@@ -1,0 +1,54 @@
+namespace sim.season
+
+priv fn twenty_clubs() -> [sim.domain.ClubId; 20] {
+    let clubs: [sim.domain.ClubId; 20] = [sim.domain.ClubId { raw: 0 }; 20]
+    for i in 0u64..20u64 {
+        clubs[i] = sim.domain.ClubId { raw: (i + 1).to_u16() }
+    }
+    clubs
+}
+
+test "generate_double_round_robin produces exact 38x10 mirrored schedule with every ordered pair once" (seed: u64, mut tape: std.Tape) {
+    let clubs = twenty_clubs()
+    let season_seed = sim.domain.SeasonSeed { raw: seed ^ tape.pick_any() }
+    let schedule = generate_double_round_robin(clubs, season_seed)
+
+    // Determinism check for same seed.
+    let schedule_again = generate_double_round_robin(clubs, season_seed)
+    assert schedule[0] == schedule_again[0]
+    assert schedule[379] == schedule_again[379]
+
+    let ordered_pairs = Set.new<u32>()
+    let fixture_ids = Set.new<sim.domain.FixtureId>()
+
+    for r in 0u64..TOTAL_ROUNDS {
+        let seen_in_round = Set.new<sim.domain.ClubId>()
+        let expected_round = (r + 1).to_u8()
+        for m in 0u64..FIXTURES_PER_ROUND {
+            let f = schedule[r * FIXTURES_PER_ROUND + m]
+            assert f.round == expected_round
+            assert f.home != f.away
+            assert fixture_ids.insert(f.id)
+            assert seen_in_round.insert(f.home)
+            assert seen_in_round.insert(f.away)
+            let pair_key: u32 = f.home.raw.to_u32() * 100 + f.away.raw.to_u32()
+            assert ordered_pairs.insert(pair_key)
+        }
+        // Every club plays exactly once in every round.
+        assert seen_in_round.len() == LEAGUE_CLUB_COUNT
+    }
+
+    // All 20 * 19 = 380 distinct ordered pairs occur exactly once.
+    assert ordered_pairs.len() == TOTAL_FIXTURES
+    assert fixture_ids.len() == TOTAL_FIXTURES
+
+    // Second half (Rounds 20..38) strictly mirrors Rounds 1..19 with home/away swapped.
+    for r in 0u64..19u64 {
+        for m in 0u64..FIXTURES_PER_ROUND {
+            let f1 = schedule[r * FIXTURES_PER_ROUND + m]
+            let f2 = schedule[(r + 19) * FIXTURES_PER_ROUND + m]
+            assert f1.home == f2.away
+            assert f1.away == f2.home
+        }
+    }
+}

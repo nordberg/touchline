@@ -1,0 +1,97 @@
+namespace sim.season
+
+/// Number of clubs in a European top-flight league season.
+pub const LEAGUE_CLUB_COUNT: u64 = 20
+
+/// Number of matchweeks in a double round-robin season.
+pub const TOTAL_ROUNDS: u64 = 38
+
+/// Fixtures per matchweek (`20 / 2`).
+pub const FIXTURES_PER_ROUND: u64 = 10
+
+/// Total fixtures across a full 38-round season (`38 * 10`).
+pub const TOTAL_FIXTURES: u64 = 380
+
+/// Single scheduled league match between two distinct clubs.
+@derive(Copy, Eq, Show)
+pub struct Fixture {
+    pub id: sim.domain.FixtureId
+    pub round: u8
+    pub home: sim.domain.ClubId
+    pub away: sim.domain.ClubId
+}
+
+priv fn ring_slot(pos: u64, round_idx: u64) -> u64 {
+    (pos + round_idx) % 19
+}
+
+/// Generates a deterministic 20-club, 38-round double round-robin schedule using the canonical
+/// circle/Berger pairing method with a seeded club-slot permutation and mirrored second half
+/// (Rounds 20..=38 swap home and away from Rounds 1..=19).
+pub fn generate_double_round_robin(
+    clubs: [sim.domain.ClubId; 20],
+    seed: sim.domain.SeasonSeed,
+) -> [Fixture; 380] {
+    let slots = clubs
+    let rng = sim.rng.derive_stream(seed, 0, .Fixture, 0)
+    rng.shuffle(mut slots)
+
+    let placeholder = Fixture {
+        id: sim.domain.FixtureId { raw: 0 },
+        round: 0,
+        home: slots[0],
+        away: slots[1],
+    }
+    let fixtures: [Fixture; 380] = [placeholder; 380]
+    let pivot = slots[19]
+
+    for r in 0u64..19u64 {
+        let first_half_round = (r + 1).to_u8()
+        let second_half_round = (r + 20).to_u8()
+
+        // Match 0: ring position 0 vs pivot (alternate home/away every round).
+        let opp0 = slots[ring_slot(0, r)]
+        let h0 = if r % 2 == 0 { opp0 } else { pivot }
+        let a0 = if r % 2 == 0 { pivot } else { opp0 }
+
+        let idx0_first = r * FIXTURES_PER_ROUND
+        let idx0_second = (r + 19) * FIXTURES_PER_ROUND
+        fixtures[idx0_first] = Fixture {
+            id: sim.domain.FixtureId { raw: (idx0_first + 1).to_u16() },
+            round: first_half_round,
+            home: h0,
+            away: a0,
+        }
+        fixtures[idx0_second] = Fixture {
+            id: sim.domain.FixtureId { raw: (idx0_second + 1).to_u16() },
+            round: second_half_round,
+            home: a0,
+            away: h0,
+        }
+
+        // Matches 1..9: pair ring position `m` with `19 - m`.
+        for m in 1u64..FIXTURES_PER_ROUND {
+            let c_left = slots[ring_slot(m, r)]
+            let c_right = slots[ring_slot(19 - m, r)]
+            let home_club = if (r + m) % 2 == 0 { c_left } else { c_right }
+            let away_club = if (r + m) % 2 == 0 { c_right } else { c_left }
+
+            let idx_first = r * FIXTURES_PER_ROUND + m
+            let idx_second = (r + 19) * FIXTURES_PER_ROUND + m
+            fixtures[idx_first] = Fixture {
+                id: sim.domain.FixtureId { raw: (idx_first + 1).to_u16() },
+                round: first_half_round,
+                home: home_club,
+                away: away_club,
+            }
+            fixtures[idx_second] = Fixture {
+                id: sim.domain.FixtureId { raw: (idx_second + 1).to_u16() },
+                round: second_half_round,
+                home: away_club,
+                away: home_club,
+            }
+        }
+    }
+
+    fixtures
+}
