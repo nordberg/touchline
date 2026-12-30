@@ -143,3 +143,49 @@ test "run_smoke_campaign produces identical 100-trial quantiles across repeated 
         assert sum_a.p50_points <= sum_a.p90_points
     }
 }
+
+priv fn make_event(idx: u32, pts: u16, rank: u8, xg_for: u32, xg_against: u32) -> bench.ports.TrialWideEvent {
+    bench.ports.TrialWideEvent {
+        model_id: "test-model",
+        tier: .TitleContender,
+        master_seed: 77,
+        trial_index: idx,
+        final_rank: rank,
+        points: pts,
+        goal_difference: 10,
+        xg_for_milli: xg_for,
+        xg_against_milli: xg_against,
+        triggers_fired: 3,
+        schema_rejections: 0,
+        net_transfer_spend_eur: 0,
+        late_season_availability_bp: 9_500,
+        elapsed_micros: 0,
+    }
+}
+
+test "compute_campaign_report calculates quantiles, milestone rates, and 10,000-resample paired bootstrap CI" {
+    let model_trials: Vec<bench.ports.TrialWideEvent> = []
+    let base_trials: Vec<bench.ports.TrialWideEvent> = []
+    for i in 0u32..20u32 {
+        let base_pts: u16 = 60 + (i % 10).to_u16()
+        let model_pts: u16 = base_pts + 8
+        let rank: u8 = if i < 4 { 1 } else if i < 10 { 3 } else if i < 15 { 6 } else { 18 }
+        model_trials.push(make_event(i, model_pts, rank, 55_000, 35_000))
+        base_trials.push(make_event(i, base_pts, 8, 48_000, 40_000))
+    }
+
+    let rep = compute_campaign_report(model_trials, .Some(base_trials), 2026)
+    assert rep.trials_completed == 20
+    assert rep.p10_points <= rep.p50_points
+    assert rep.p50_points <= rep.p90_points
+    assert rep.title_rate_bp == 2_000
+    assert rep.top4_rate_bp == 5_000
+    assert rep.top6_rate_bp == 7_500
+    assert rep.survival_rate_bp == 7_500
+    assert rep.delta_points_ci is .Some(ci) && ci.mean_milli == 8_000 && ci.lower_95_milli == 8_000 && ci.upper_95_milli == 8_000
+    assert rep.delta_xgd_ci is .Some(xci) && xci.mean_milli == 12_000 && xci.lower_95_milli == 12_000
+
+    // Comparing a run against itself yields an exact zero CI.
+    let self_rep = compute_campaign_report(model_trials, .Some(model_trials), 2026)
+    assert self_rep.delta_points_ci is .Some(zci) && zci.lower_95_milli == 0 && zci.upper_95_milli == 0
+}

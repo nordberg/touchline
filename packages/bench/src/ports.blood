@@ -83,7 +83,7 @@ pub struct TrialWideEvent {
 
 /// Narrow consumer-declared port for the single managed club's decision maker
 /// (wired to an LLM HTTP layer in benchmark runs, a baseline heuristic in calibration, or TUI input in play mode).
-pub service ManagerAgent {
+pub shareable service ManagerAgent {
     fn plan_transfer_week(ctx: TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { AgentError };
     fn plan_training_week(ctx: TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { AgentError };
     fn submit_match_plan(ctx: MatchContext) -> sim.tactics.VerifiedMatchPlan fails { AgentError };
@@ -91,7 +91,7 @@ pub service ManagerAgent {
 }
 
 /// Narrow port for emitting canonical wide events without scattering log lines across business logic.
-pub service TelemetrySink {
+pub shareable service TelemetrySink {
     fn emit_trial(event: TrialWideEvent);
 }
 

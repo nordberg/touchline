@@ -1,0 +1,43 @@
+namespace adapters.baseline
+
+test "differential equivalence oracle: 20-trial campaign under Tasks.Deterministic vs PoolTasks is bit-identical" {
+    let ds = provide { std.sys.Host, adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+    }
+
+    let cfg_det = bench.campaign.CampaignConfig {
+        model_id: "baseline-heuristic",
+        tier: .MidTablePush,
+        master_seed: sim.domain.SeasonSeed { raw: 2026_0403 },
+        trial_count: 20,
+    }
+    let cfg_par = bench.campaign.CampaignConfig {
+        model_id: "baseline-heuristic",
+        tier: .MidTablePush,
+        master_seed: sim.domain.SeasonSeed { raw: 2026_0403 },
+        trial_count: 20,
+    }
+
+    let out_det = provide { std.tasks.Tasks.Deterministic, BaselineHeuristicAgent, SilentTelemetry } {
+        bench.campaign.run_campaign(cfg_det, ds, .None)?
+    }
+    let out_par = provide { std.tasks.PoolTasks, BaselineHeuristicAgent, SilentTelemetry } {
+        bench.campaign.run_campaign(cfg_par, ds, .Some(out_det.trials))?
+    }
+
+    assert out_det.trials.len() == 20
+    assert out_par.trials.len() == 20
+    for i in 0u64..20u64 {
+        assert out_det.trials[i] == out_par.trials[i]
+    }
+    assert out_det.report.mean_points_milli == out_par.report.mean_points_milli
+    assert out_det.report.sd_points_milli == out_par.report.sd_points_milli
+    assert out_det.report.p10_points == out_par.report.p10_points
+    assert out_det.report.p50_points == out_par.report.p50_points
+    assert out_det.report.p90_points == out_par.report.p90_points
+    assert out_det.report.mean_xgd_milli == out_par.report.mean_xgd_milli
+    assert out_par.report.delta_points_ci is .Some(ci)
+        && ci.mean_milli == 0
+        && ci.lower_95_milli == 0
+        && ci.upper_95_milli == 0
+}

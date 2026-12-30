@@ -112,3 +112,42 @@ pub fn run_smoke_campaign(
         total_schema_rejections: total_rejections,
     }
 }
+
+/// Complete output of a parallel multi-season CRN benchmark campaign.
+pub struct CampaignOutput {
+    pub report: CampaignReport
+    pub trials: Vec<bench.ports.TrialWideEvent>
+}
+
+/// Runs a parallel N-season Common Random Numbers (CRN) benchmark campaign using Blood's
+/// structured concurrency (`std.tasks.par_map`), collecting `TrialWideEvent`s in deterministic
+/// `trial_index` order `0..cfg.trial_count` and computing a full `CampaignReport` with optional
+/// 10,000-resample paired bootstrap 95% confidence intervals against `baseline_trials`.
+pub fn run_campaign(
+    cfg: CampaignConfig,
+    dataset: bench.ports.VerifiedLeagueDataset,
+    baseline_trials: Option<[bench.ports.TrialWideEvent]>,
+) -> CampaignOutput needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink, std.tasks.Tasks } fails { sim.season.SeasonError } {
+    let indices = Vec.with_capacity<u32>(cfg.trial_count.to_u64())
+    for t in 0u32..cfg.trial_count {
+        indices.push(t)
+    }
+
+    let results = std.tasks.par_map(indices) { t =>
+        try run_full_season_trial(cfg.model_id, cfg.tier, cfg.master_seed, t, dataset)
+    }
+
+    let events = Vec.with_capacity<bench.ports.TrialWideEvent>(results.len())
+    for res in move results {
+        match move res {
+            .Ok(ev) => events.push(move ev)
+            .Err(e) => fail e
+        }
+    }
+
+    let report = compute_campaign_report(events, baseline_trials, cfg.master_seed.raw)
+    CampaignOutput {
+        report: move report,
+        trials: move events,
+    }
+}

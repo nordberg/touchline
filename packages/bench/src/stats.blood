@@ -1,0 +1,207 @@
+namespace bench.campaign
+
+/// Canonical number of deterministic paired bootstrap resamples for 95% confidence intervals.
+pub const BOOTSTRAP_RESAMPLES: u64 = 10_000
+
+/// Fixed-point 95% paired bootstrap confidence interval in milli-units (`1_000 == 1.000`).
+@derive(Copy, Eq, Show)
+pub struct BootstrapCi {
+    pub mean_milli: i64
+    pub lower_95_milli: i64
+    pub upper_95_milli: i64
+}
+
+/// Complete statistical benchmark report aggregated across N paired-seed season trials.
+@derive(Eq, Show)
+pub struct CampaignReport {
+    pub model_id: str
+    pub tier: bench.ports.ScenarioTier
+    pub master_seed: u64
+    pub trials_completed: u32
+    pub mean_points_milli: u32
+    pub sd_points_milli: u32
+    pub p10_points: u16
+    pub p50_points: u16
+    pub p90_points: u16
+    pub mean_xgd_milli: i32
+    pub p10_xgd_milli: i32
+    pub p50_xgd_milli: i32
+    pub p90_xgd_milli: i32
+    pub title_rate_bp: u16
+    pub top4_rate_bp: u16
+    pub top6_rate_bp: u16
+    pub survival_rate_bp: u16
+    pub total_triggers_fired: u32
+    pub total_schema_rejections: u32
+    pub delta_points_ci: Option<BootstrapCi>
+    pub delta_xgd_ci: Option<BootstrapCi>
+}
+
+priv fn pct_u16(sorted: [u16], pct: u64) -> u16 {
+    if sorted.len() == 0 { return 0 }
+    let idx = ((sorted.len() - 1) * pct) / 100
+    sorted[idx]
+}
+
+priv fn pct_i32(sorted: [i32], pct: u64) -> i32 {
+    if sorted.len() == 0 { return 0 }
+    let idx = ((sorted.len() - 1) * pct) / 100
+    sorted[idx]
+}
+
+/// Exact integer floor square root via binary Newton-Raphson (zero floating point).
+priv fn isqrt_u64(n: u64) -> u64 {
+    if n <= 1 { return n }
+    loop (x: u64 = n, y: u64 = (n + 1) / 2) {
+        if y >= x { break x }
+        continue(y, (y + n / y) / 2)
+    }
+}
+
+/// Pure deterministic 10,000-resample paired bootstrap 95% CI over signed milli-unit deltas.
+priv fn paired_bootstrap_ci(deltas_milli: [i64], seed: u64) -> BootstrapCi {
+    let n = deltas_milli.len()
+    if n == 0 {
+        return BootstrapCi { mean_milli: 0, lower_95_milli: 0, upper_95_milli: 0 }
+    }
+
+    let sum: i64 = 0
+    for d in deltas_milli {
+        sum += d
+    }
+    let observed_mean = sum / n.to_i64()
+
+    let rng = std.rand.seeded(std.rand.splitmix_mix(seed ^ 0xB007_574A_95C1_0001u64))
+    let means = Vec.with_capacity<i64>(BOOTSTRAP_RESAMPLES)
+    for _ in 0u64..BOOTSTRAP_RESAMPLES {
+        let s: i64 = 0
+        for _ in 0u64..n {
+            let idx = rng.below(n)
+            s += deltas_milli[idx]
+        }
+        means.push(s / n.to_i64())
+    }
+    means.sort()
+
+    // 2.5th and 97.5th percentiles of 10,000 sorted resample means.
+    let lo_idx = (BOOTSTRAP_RESAMPLES * 25) / 1_000
+    let hi_idx = (BOOTSTRAP_RESAMPLES * 975) / 1_000
+    BootstrapCi {
+        mean_milli: observed_mean,
+        lower_95_milli: means[lo_idx],
+        upper_95_milli: means[hi_idx],
+    }
+}
+
+/// Aggregates a slice of `TrialWideEvent`s into a `CampaignReport` with Mean, SD, P10/P50/P90
+/// points & xGD, milestone rates in basis points, and optional 10,000-resample paired bootstrap
+/// 95% confidence intervals against `baseline_trials`.
+pub fn compute_campaign_report(
+    trials: [bench.ports.TrialWideEvent],
+    baseline_trials: Option<[bench.ports.TrialWideEvent]>,
+    seed: u64,
+) -> CampaignReport {
+    let n = trials.len()
+    if n == 0 {
+        return CampaignReport {
+            model_id: "",
+            tier: .TitleContender,
+            master_seed: seed,
+            trials_completed: 0,
+            mean_points_milli: 0,
+            sd_points_milli: 0,
+            p10_points: 0,
+            p50_points: 0,
+            p90_points: 0,
+            mean_xgd_milli: 0,
+            p10_xgd_milli: 0,
+            p50_xgd_milli: 0,
+            p90_xgd_milli: 0,
+            title_rate_bp: 0,
+            top4_rate_bp: 0,
+            top6_rate_bp: 0,
+            survival_rate_bp: 0,
+            total_triggers_fired: 0,
+            total_schema_rejections: 0,
+            delta_points_ci: .None,
+            delta_xgd_ci: .None,
+        }
+    }
+
+    let pts_sorted = Vec.with_capacity<u16>(n)
+    let xgd_sorted = Vec.with_capacity<i32>(n)
+    let pts_sum: u64 = 0
+    let xgd_sum: i64 = 0
+    let title_cnt: u64 = 0
+    let top4_cnt: u64 = 0
+    let top6_cnt: u64 = 0
+    let surv_cnt: u64 = 0
+    let triggers: u32 = 0
+    let rejections: u32 = 0
+
+    for ev in trials {
+        pts_sorted.push(ev.points)
+        let xgd = ev.xg_for_milli.to_i32() - ev.xg_against_milli.to_i32()
+        xgd_sorted.push(xgd)
+        pts_sum += ev.points.to_u64()
+        xgd_sum += xgd.to_i64()
+        if ev.final_rank == 1 { title_cnt += 1 }
+        if ev.final_rank <= 4 { top4_cnt += 1 }
+        if ev.final_rank <= 6 { top6_cnt += 1 }
+        if ev.final_rank <= 17 { surv_cnt += 1 }
+        triggers += ev.triggers_fired
+        rejections += ev.schema_rejections
+    }
+
+    pts_sorted.sort()
+    xgd_sorted.sort()
+
+    let mean_pts_milli = (pts_sum * 1_000) / n
+    let var_sum: u64 = 0
+    for ev in trials {
+        let p_milli = ev.points.to_u64() * 1_000
+        let diff = if p_milli >= mean_pts_milli { p_milli - mean_pts_milli } else { mean_pts_milli - p_milli }
+        var_sum += diff * diff
+    }
+    let sd_pts_milli = isqrt_u64(var_sum / n).to_u32()
+
+    let delta_pts_ci: Option<BootstrapCi> = .None
+    let delta_xgd_ci: Option<BootstrapCi> = .None
+    if baseline_trials is .Some(base) && base.len() == n {
+        let d_pts = Vec.with_capacity<i64>(n)
+        let d_xgd = Vec.with_capacity<i64>(n)
+        for i in 0u64..n {
+            let dp = (trials[i].points.to_i64() - base[i].points.to_i64()) * 1_000
+            let xgd_m = trials[i].xg_for_milli.to_i64() - trials[i].xg_against_milli.to_i64()
+            let xgd_b = base[i].xg_for_milli.to_i64() - base[i].xg_against_milli.to_i64()
+            d_pts.push(dp)
+            d_xgd.push(xgd_m - xgd_b)
+        }
+        delta_pts_ci = .Some(paired_bootstrap_ci(d_pts, seed))
+        delta_xgd_ci = .Some(paired_bootstrap_ci(d_xgd, seed ^ 0x55AA_55AA_55AA_55AAu64))
+    }
+
+    CampaignReport {
+        model_id: trials[0].model_id.clone(),
+        tier: trials[0].tier,
+        master_seed: trials[0].master_seed,
+        trials_completed: n.to_u32(),
+        mean_points_milli: mean_pts_milli.to_u32(),
+        sd_points_milli: sd_pts_milli,
+        p10_points: pct_u16(pts_sorted, 10),
+        p50_points: pct_u16(pts_sorted, 50),
+        p90_points: pct_u16(pts_sorted, 90),
+        mean_xgd_milli: (xgd_sum / n.to_i64()).to_i32(),
+        p10_xgd_milli: pct_i32(xgd_sorted, 10),
+        p50_xgd_milli: pct_i32(xgd_sorted, 50),
+        p90_xgd_milli: pct_i32(xgd_sorted, 90),
+        title_rate_bp: ((title_cnt * 10_000) / n).to_u16(),
+        top4_rate_bp: ((top4_cnt * 10_000) / n).to_u16(),
+        top6_rate_bp: ((top6_cnt * 10_000) / n).to_u16(),
+        survival_rate_bp: ((surv_cnt * 10_000) / n).to_u16(),
+        total_triggers_fired: triggers,
+        total_schema_rejections: rejections,
+        delta_points_ci: delta_pts_ci,
+        delta_xgd_ci: delta_xgd_ci,
+    }
+}
