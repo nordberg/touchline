@@ -1,0 +1,149 @@
+namespace sim.domain
+
+/// Smallest registrable league squad.
+pub const MIN_SQUAD_SIZE: u64 = 18
+
+/// Largest registrable league squad.
+pub const MAX_SQUAD_SIZE: u64 = 25
+
+/// Minimum registered goalkeepers per squad.
+pub const MIN_SQUAD_GOALKEEPERS: u64 = 2
+
+/// Untrusted club submission from a dataset loader, scenario builder, or test fixture.
+pub struct RawClubDraft {
+    pub id: ClubId
+    pub name: str
+    pub squad: Vec<Player>
+    pub transfer_budget: MoneyEur
+    pub weekly_wage_cap: MoneyEur
+    pub contracts: Vec<Contract>
+    pub tactical_cohesion: Percentage
+}
+
+/// Typed reasons a club draft cannot be registered, reported in the order the parser checks them.
+@derive(Copy, Eq, Show)
+pub enum ClubParseError {
+    EmptyName
+    SquadTooSmall { size: u64 }
+    SquadTooLarge { size: u64 }
+    DuplicatePlayer { player_id: PlayerId }
+    TooFewGoalkeepers { count: u64 }
+    InvalidLedger { cause: FinanceError }
+    MissingContract { player_id: PlayerId }
+    OrphanContract { player_id: PlayerId }
+}
+
+/// Proof-carrying registered club sealed to `sim.domain`. Guarantees:
+/// 1. `squad` holds `18..=25` players with unique `PlayerId`s, at least 2 of them goalkeepers.
+/// 2. `ledger` holds exactly one contract per squad player and no contract for anyone else,
+///    so the derived wage bill is the squad's wage bill and fits the wage cap.
+/// Squad size and goalkeeper count are derived from `squad` on read, never stored.
+pub struct VerifiedClub {
+    priv id: ClubId
+    priv name: str
+    priv squad: Vec<Player>
+    priv ledger: FinancialLedger
+    priv tactical_cohesion: Percentage
+}
+
+/// Branded club identifier.
+pub fn VerifiedClub.id(club: VerifiedClub) -> ClubId {
+    club.id
+}
+
+/// Display name of the club.
+pub fn VerifiedClub.name(club: VerifiedClub) -> view str {
+    club.name
+}
+
+/// Read-only view of the registered squad.
+pub fn VerifiedClub.squad_view(club: VerifiedClub) -> [Player] {
+    club.squad
+}
+
+/// Read-only view of the club ledger.
+pub fn VerifiedClub.ledger_view(club: VerifiedClub) -> view FinancialLedger {
+    club.ledger
+}
+
+/// Squad-wide tactical cohesion built up through training.
+pub fn VerifiedClub.tactical_cohesion(club: VerifiedClub) -> Percentage {
+    club.tactical_cohesion
+}
+
+/// Registered squad size, derived from the squad list.
+pub fn VerifiedClub.squad_size(club: VerifiedClub) -> u64 {
+    club.squad.len()
+}
+
+/// Registered goalkeepers, derived from the squad list.
+pub fn VerifiedClub.goalkeeper_count(club: VerifiedClub) -> u64 {
+    count_goalkeepers(club.squad)
+}
+
+/// The registered player with `player_id`, if any.
+pub fn VerifiedClub.player(club: VerifiedClub, player_id: PlayerId) -> Option<Player> {
+    for p in club.squad {
+        if p.id == player_id { return .Some(p) }
+    }
+    .None
+}
+
+priv fn count_goalkeepers(squad: [Player]) -> u64 {
+    let count: u64 = 0
+    for p in squad {
+        if p.is_goalkeeper { count += 1 }
+    }
+    count
+}
+
+/// Parses an untrusted club draft once into a `VerifiedClub`, enforcing squad cardinality,
+/// unique player IDs, goalkeeper cover, ledger invariants, and a one-to-one player/contract mapping.
+pub fn parse_club(move raw: RawClubDraft) -> VerifiedClub fails { ClubParseError } {
+    if raw.name.trim().is_empty() {
+        fail ClubParseError.EmptyName
+    }
+    let size = raw.squad.len()
+    if size < MIN_SQUAD_SIZE {
+        fail ClubParseError.SquadTooSmall { size }
+    }
+    if size > MAX_SQUAD_SIZE {
+        fail ClubParseError.SquadTooLarge { size }
+    }
+    let registered = Set.new<PlayerId>()
+    for p in raw.squad {
+        if !registered.insert(p.id) {
+            fail ClubParseError.DuplicatePlayer { player_id: p.id }
+        }
+    }
+    let goalkeepers = count_goalkeepers(raw.squad)
+    if goalkeepers < MIN_SQUAD_GOALKEEPERS {
+        fail ClubParseError.TooFewGoalkeepers { count: goalkeepers }
+    }
+
+    let ledger = FinancialLedger.open(raw.transfer_budget, raw.weekly_wage_cap, move raw.contracts) catch {
+        e => fail ClubParseError.InvalidLedger { cause: e }
+    }
+    // The ledger proves contracts are unique per player, so "every player has one" plus
+    // "no contract without a player" establishes an exact one-to-one mapping.
+    let contracted = Set.new<PlayerId>()
+    for c in ledger.contracts_view() {
+        if !registered.contains(c.player_id) {
+            fail ClubParseError.OrphanContract { player_id: c.player_id }
+        }
+        let _ = contracted.insert(c.player_id)
+    }
+    for p in raw.squad {
+        if !contracted.contains(p.id) {
+            fail ClubParseError.MissingContract { player_id: p.id }
+        }
+    }
+
+    VerifiedClub {
+        id: raw.id,
+        name: move raw.name,
+        squad: move raw.squad,
+        ledger: move ledger,
+        tactical_cohesion: raw.tactical_cohesion,
+    }
+}

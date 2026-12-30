@@ -14,6 +14,12 @@ priv fn test_squad() -> Vec<sim.domain.Player> {
         stamina: 95,
         morale: 82,
         availability: .Available,
+        age: 26,
+        composure: 70,
+        aerial: 70,
+        tactical_iq: 70,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Right,
     })
     for id in 2u32..=14u32 {
         squad.push(sim.domain.Player {
@@ -28,6 +34,12 @@ priv fn test_squad() -> Vec<sim.domain.Player> {
             stamina: 90,
             morale: 80,
             availability: .Available,
+            age: 26,
+            composure: 70,
+            aerial: 70,
+            tactical_iq: 70,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
         })
     }
     squad

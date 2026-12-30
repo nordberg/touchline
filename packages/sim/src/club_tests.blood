@@ -1,0 +1,142 @@
+namespace sim.domain
+
+priv fn club_player(raw_id: u32, is_gk: bool) -> Player {
+    Player {
+        id: PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        age: 24,
+        defending: 70,
+        passing: 70,
+        finishing: 70,
+        pressing: 70,
+        pace: 70,
+        goalkeeping: if is_gk { 78 } else { 15 },
+        composure: 68,
+        aerial: 66,
+        tactical_iq: 72,
+        stamina: 92,
+        morale: 75,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Right,
+    }
+}
+
+priv fn club_contract(raw_id: u32) -> Contract {
+    Contract {
+        player_id: PlayerId { raw: raw_id },
+        weekly_wage: MoneyEur { raw: 10_000 },
+        years_remaining: 2,
+        role: .SquadRotation,
+        release_clause: .None,
+    }
+}
+
+/// Builds a club draft with `size` players whose first `goalkeepers` are keepers, each under contract.
+priv fn club_draft(size: u32, goalkeepers: u32) -> RawClubDraft {
+    let squad: Vec<Player> = []
+    let contracts: Vec<Contract> = []
+    for i in 0u32..size {
+        squad.push(club_player(i + 1, i < goalkeepers))
+        contracts.push(club_contract(i + 1))
+    }
+    RawClubDraft {
+        id: ClubId { raw: 9 },
+        name: "Nordhavn Athletic",
+        squad: move squad,
+        transfer_budget: MoneyEur { raw: 25_000_000 },
+        weekly_wage_cap: MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 60,
+    }
+}
+
+test "parse_club accepts a 20-player, 2-goalkeeper contracted squad and derives counts" {
+    let club = parse_club(club_draft(20, 2))?
+    assert club.id() == ClubId { raw: 9 }
+    assert club.squad_size() == 20
+    assert club.goalkeeper_count() == 2
+    assert club.ledger_view().current_weekly_wages() == MoneyEur { raw: 200_000 }
+    assert club.player(PlayerId { raw: 20 }).is_some()
+    assert club.player(PlayerId { raw: 21 }).is_none()
+}
+
+test "parse_club rejects 17-player and 26-player squads" {
+    let small = try parse_club(club_draft(17, 2))
+    assert small is .Err(ClubParseError.SquadTooSmall { size: 17 })
+    let large = try parse_club(club_draft(26, 2))
+    assert large is .Err(ClubParseError.SquadTooLarge { size: 26 })
+}
+
+test "parse_club rejects a single-goalkeeper squad" {
+    let res = try parse_club(club_draft(20, 1))
+    assert res is .Err(ClubParseError.TooFewGoalkeepers { count: 1 })
+}
+
+test "parse_club rejects duplicate player ids" {
+    let draft = club_draft(20, 2)
+    draft.squad[19] = club_player(5, false)
+    let res = try parse_club(draft)
+    assert res is .Err(ClubParseError.DuplicatePlayer { player_id: PlayerId { raw: 5 } })
+}
+
+test "parse_club rejects orphan contracts, missing contracts, and over-cap wage bills" {
+    let orphan = club_draft(20, 2)
+    orphan.contracts.push(club_contract(999))
+    let orphan_res = try parse_club(orphan)
+    assert orphan_res is .Err(ClubParseError.OrphanContract { player_id: PlayerId { raw: 999 } })
+
+    let missing = club_draft(20, 2)
+    let _ = missing.contracts.pop()?
+    let missing_res = try parse_club(missing)
+    assert missing_res is .Err(ClubParseError.MissingContract { player_id: PlayerId { raw: 20 } })
+
+    let over = club_draft(20, 2)
+    over.weekly_wage_cap = MoneyEur { raw: 199_999 }
+    let over_res = try parse_club(over)
+    assert over_res is .Err(ClubParseError.InvalidLedger { cause: FinanceError.WageCapExceeded { .. } })
+
+    let unnamed = club_draft(20, 2)
+    unnamed.name = "   "
+    let unnamed_res = try parse_club(unnamed)
+    assert unnamed_res is .Err(ClubParseError.EmptyName)
+}
+
+test "parse_club accepts exactly the drafts satisfying size, uniqueness, keeper, and contract rules" (seed: u64, mut tape: std.Tape) {
+    let size = tape.uint_span(14, 29).to_u32()
+    let goalkeepers = tape.pick(5).to_u32()
+    let inject_duplicate = tape.pick(4) == 0
+    let inject_orphan = tape.pick(4) == 0
+    let draft = club_draft(size, goalkeepers)
+    if inject_duplicate {
+        let last = size.to_u64() - 1
+        let keeper_flag = draft.squad[last].is_goalkeeper
+        draft.squad[last] = club_player(size - 1, keeper_flag)
+        let _ = draft.contracts.pop()?
+    }
+    if inject_orphan {
+        draft.contracts.push(club_contract(5_000))
+    }
+
+    let res = try parse_club(draft)
+    let size64 = size.to_u64()
+    let gk64 = std.num.min(goalkeepers, size).to_u64()
+    if size64 < MIN_SQUAD_SIZE {
+        assert res is .Err(ClubParseError.SquadTooSmall { .. })
+    } else if size64 > MAX_SQUAD_SIZE {
+        assert res is .Err(ClubParseError.SquadTooLarge { .. })
+    } else if inject_duplicate {
+        assert res is .Err(ClubParseError.DuplicatePlayer { .. })
+    } else if gk64 < MIN_SQUAD_GOALKEEPERS {
+        assert res is .Err(ClubParseError.TooFewGoalkeepers { .. })
+    } else if inject_orphan {
+        assert res is .Err(ClubParseError.OrphanContract { player_id: PlayerId { raw: 5_000 } })
+    } else {
+        assert res is .Ok(_)
+        if res is .Ok(club) {
+            assert club.squad_size() == size64
+            assert club.goalkeeper_count() == gk64
+            assert club.ledger_view().contracts_view().len() == size64
+        }
+    }
+}

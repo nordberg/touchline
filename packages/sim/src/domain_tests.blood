@@ -13,6 +13,12 @@ priv fn sample_player(raw_id: u32, is_gk: bool, avail: Availability) -> Player {
         stamina: 90,
         morale: 80,
         availability: avail,
+        age: 26,
+        composure: 70,
+        aerial: 70,
+        tactical_iq: 70,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Right,
     }
 }
 

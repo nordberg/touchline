@@ -75,20 +75,35 @@ pub enum OutfieldRole {
     Striker
 }
 
+/// Preferred kicking foot (a three-way sum type rather than a pair of `left`/`right` booleans).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Foot {
+    Left
+    Right
+    Either
+}
+
 /// Authoritative player record owned by a club squad.
 @derive(Copy, Eq, Show)
 pub struct Player {
     pub id: PlayerId
     pub is_goalkeeper: bool
+    pub age: u8
     pub defending: Rating
     pub passing: Rating
     pub finishing: Rating
     pub pressing: Rating
     pub pace: Rating
     pub goalkeeping: Rating
+    pub composure: Rating
+    pub aerial: Rating
+    pub tactical_iq: Rating
     pub stamina: Percentage
     pub morale: Percentage
     pub availability: Availability
+    /// Season yellow cards counted toward accumulation bans (reset by the season stepper).
+    pub yellow_cards_accumulated: u8
+    pub preferred_foot: Foot
 }
 
 /// Outfield assignment pairing an eligible player with a spatial home zone and tactical role.
