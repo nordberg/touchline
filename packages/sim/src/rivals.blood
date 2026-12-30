@@ -1,0 +1,381 @@
+namespace sim.rivals
+
+/// Persistent tactical and squad-building identity assigned to each of the 19 rival clubs.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ClubArchetype {
+    HighPressPossessor
+    PragmaticCounter
+    CompactLowBlock
+    WingOverloadDirect
+    YouthMoneyball
+}
+
+/// Fixture schedule density for weekly training selection (replaces boolean congested flag).
+@derive(Copy, Eq, Show)
+pub enum ScheduleLoad {
+    Normal
+    Congested
+}
+
+@derive(Copy)
+priv struct ScoredPlayer {
+    player: sim.domain.Player
+    score: u32
+}
+
+@derive(Copy)
+priv struct FormationSlot {
+    row: u8
+    ch: u8
+    role: sim.domain.OutfieldRole
+}
+
+priv fn archetype_formation(archetype: ClubArchetype) -> [FormationSlot; 10] {
+    match archetype {
+        .HighPressPossessor | .YouthMoneyball => [
+            FormationSlot { row: 0, ch: 0, role: .WingBack },
+            FormationSlot { row: 0, ch: 1, role: .CenterBack },
+            FormationSlot { row: 0, ch: 3, role: .CenterBack },
+            FormationSlot { row: 0, ch: 4, role: .WingBack },
+            FormationSlot { row: 1, ch: 2, role: .HoldingMid },
+            FormationSlot { row: 2, ch: 1, role: .Playmaker },
+            FormationSlot { row: 2, ch: 3, role: .BoxToBox },
+            FormationSlot { row: 2, ch: 0, role: .InsideForward },
+            FormationSlot { row: 2, ch: 4, role: .InsideForward },
+            FormationSlot { row: 3, ch: 2, role: .Striker },
+        ]
+        .PragmaticCounter => [
+            FormationSlot { row: 0, ch: 0, role: .FullBack },
+            FormationSlot { row: 0, ch: 1, role: .CenterBack },
+            FormationSlot { row: 0, ch: 3, role: .CenterBack },
+            FormationSlot { row: 0, ch: 4, role: .FullBack },
+            FormationSlot { row: 1, ch: 0, role: .Winger },
+            FormationSlot { row: 1, ch: 1, role: .HoldingMid },
+            FormationSlot { row: 1, ch: 3, role: .BoxToBox },
+            FormationSlot { row: 1, ch: 4, role: .Winger },
+            FormationSlot { row: 3, ch: 1, role: .Striker },
+            FormationSlot { row: 3, ch: 3, role: .Striker },
+        ]
+        .CompactLowBlock => [
+            FormationSlot { row: 0, ch: 0, role: .FullBack },
+            FormationSlot { row: 0, ch: 1, role: .CenterBack },
+            FormationSlot { row: 0, ch: 2, role: .CenterBack },
+            FormationSlot { row: 0, ch: 3, role: .CenterBack },
+            FormationSlot { row: 0, ch: 4, role: .FullBack },
+            FormationSlot { row: 1, ch: 1, role: .HoldingMid },
+            FormationSlot { row: 1, ch: 2, role: .HoldingMid },
+            FormationSlot { row: 1, ch: 3, role: .BoxToBox },
+            FormationSlot { row: 3, ch: 1, role: .Striker },
+            FormationSlot { row: 3, ch: 3, role: .Striker },
+        ]
+        .WingOverloadDirect => [
+            FormationSlot { row: 0, ch: 0, role: .WingBack },
+            FormationSlot { row: 0, ch: 1, role: .CenterBack },
+            FormationSlot { row: 0, ch: 3, role: .CenterBack },
+            FormationSlot { row: 0, ch: 4, role: .FullBack },
+            FormationSlot { row: 1, ch: 1, role: .HoldingMid },
+            FormationSlot { row: 1, ch: 3, role: .BoxToBox },
+            FormationSlot { row: 2, ch: 0, role: .Winger },
+            FormationSlot { row: 2, ch: 2, role: .Playmaker },
+            FormationSlot { row: 2, ch: 4, role: .Winger },
+            FormationSlot { row: 3, ch: 2, role: .Striker },
+        ]
+    }
+}
+
+/// Canonical base tactical profile for an archetype (also used as opponent scouting prior).
+pub fn archetype_profile(
+    archetype: ClubArchetype,
+    opponent_profile: sim.tactics.TacticalProfile,
+) -> sim.tactics.TacticalProfile {
+    match archetype {
+        .HighPressPossessor => sim.tactics.TacticalProfile {
+            press: .HighPress,
+            progression: .PatientPossession,
+            focus: .HalfSpaces,
+        }
+        .PragmaticCounter => {
+            let press: sim.tactics.PressRegime = if opponent_profile.press == .LowBlock {
+                .HighPress
+            } else {
+                .MidBlock
+            }
+            sim.tactics.TacticalProfile {
+                press,
+                progression: .VerticalCounter,
+                focus: .BalancedWidth,
+            }
+        }
+        .CompactLowBlock => sim.tactics.TacticalProfile {
+            press: .LowBlock,
+            progression: .DirectChannel,
+            focus: .CentralThrough,
+        }
+        .WingOverloadDirect => sim.tactics.TacticalProfile {
+            press: .HighPress,
+            progression: .DirectChannel,
+            focus: .LeftOverload,
+        }
+        .YouthMoneyball => sim.tactics.TacticalProfile {
+            press: .CounterPress,
+            progression: .VerticalCounter,
+            focus: .HalfSpaces,
+        }
+    }
+}
+
+priv fn player_selection_score(p: sim.domain.Player, archetype: ClubArchetype) -> u32 {
+    let eff_def = sim.match_engine.effective_rating(p.defending, p.stamina, p.morale)
+    let eff_pas = sim.match_engine.effective_rating(p.passing, p.stamina, p.morale)
+    let eff_fin = sim.match_engine.effective_rating(p.finishing, p.stamina, p.morale)
+    let eff_prs = sim.match_engine.effective_rating(p.pressing, p.stamina, p.morale)
+    let eff_pac = sim.match_engine.effective_rating(p.pace, p.stamina, p.morale)
+    let base: u32 = match archetype {
+        .HighPressPossessor => eff_pas * 3 + eff_prs * 3 + eff_def * 2 + eff_fin * 2
+        .PragmaticCounter => eff_def * 3 + eff_pac * 3 + eff_fin * 2 + eff_pas * 2
+        .CompactLowBlock => eff_def * 4 + eff_prs * 2 + eff_fin * 2 + eff_pas * 2
+        .WingOverloadDirect => eff_pac * 3 + eff_fin * 3 + eff_pas * 2 + eff_def * 2
+        .YouthMoneyball => {
+            let youth_bonus: u32 = if p.age <= 23 { 350 } else { 0 }
+            eff_prs * 3 + eff_pac * 3 + eff_pas * 2 + eff_fin * 2 + youth_bonus
+        }
+    }
+    base
+}
+
+/// Generates a deterministic, 100% legal `VerifiedMatchPlan` for a rival club under `archetype`.
+/// Handles injury/suspension crises gracefully down to the minimum legal 11 fit players
+/// (1 available GK + 10 available outfielders, or using a spare fit GK outfield if needed).
+pub fn rival_match_plan(
+    club: sim.domain.VerifiedClub,
+    archetype: ClubArchetype,
+    opponent_profile: sim.tactics.TacticalProfile,
+) -> sim.tactics.VerifiedMatchPlan fails { sim.tactics.MatchPlanParseError } {
+    let gks: Vec<ScoredPlayer> = []
+    let outfielders: Vec<ScoredPlayer> = []
+
+    for p in club.squad_view() {
+        if !(p.availability is .Available) { continue }
+        if p.is_goalkeeper {
+            let score = sim.match_engine.effective_rating(p.goalkeeping, p.stamina, p.morale)
+            gks.push(ScoredPlayer { player: p, score })
+        } else {
+            let score = player_selection_score(p, archetype)
+            outfielders.push(ScoredPlayer { player: p, score })
+        }
+    }
+
+    gks.sort_by { a, b =>
+        if b.score != a.score { b.score.cmp(a.score) } else { a.player.id.raw.cmp(b.player.id.raw) }
+    }
+    outfielders.sort_by { a, b =>
+        if b.score != a.score { b.score.cmp(a.score) } else { a.player.id.raw.cmp(b.player.id.raw) }
+    }
+
+    // Pick best available GK; if outfielders < 10 during an extreme crisis, pull spare GKs outfield.
+    let gk_id = if gks.len() > 0 {
+        gks[0].player.id
+    } else {
+        club.squad_view()[0].id
+    }
+
+    let pool: Vec<sim.domain.Player> = []
+    for sp in outfielders {
+        pool.push(sp.player)
+    }
+    for i in 1u64..gks.len() {
+        pool.push(gks[i].player)
+    }
+
+    let formation = archetype_formation(archetype)
+    let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    let starter_count = std.num.min(pool.len(), 10u64)
+    for i in 0u64..starter_count {
+        let f = formation[i]
+        slots.push(sim.domain.OutfieldSlot {
+            player_id: pool[i].id,
+            zone: sim.domain.PitchZone {
+                row: sim.domain.PitchRow(f.row),
+                channel: sim.domain.PitchChannel(f.ch),
+            },
+            role: f.role,
+        })
+    }
+
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(7)
+    let bench_end = std.num.min(pool.len(), 17u64)
+    for i in starter_count..bench_end {
+        bench.push(pool[i].id)
+    }
+
+    let profile = archetype_profile(archetype, opponent_profile)
+    let rules = Vec.with_capacity<sim.tactics.TouchlineRule>(3)
+
+    // Rule 1: protective low-block shift when leading late.
+    rules.push(sim.tactics.TouchlineRule {
+        condition: sim.tactics.TriggerCondition {
+            from_minute: 75,
+            to_minute: 90,
+            score: .Leading,
+        },
+        action: .ShiftTactics {
+            next_profile: sim.tactics.TacticalProfile {
+                press: .LowBlock,
+                progression: .PatientPossession,
+                focus: profile.focus,
+            },
+        },
+    })
+
+    // Rule 2 & 3: fresh legs at minute 62 if bench players are available.
+    if slots.len() == 10 && bench.len() >= 1 {
+        let f_sub1 = formation[9]
+        rules.push(sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition {
+                from_minute: 62,
+                to_minute: 90,
+                score: .AnyScore,
+            },
+            action: .Substitute {
+                off_starter: slots[9].player_id,
+                on_bench: bench[0],
+                zone: sim.domain.PitchZone {
+                    row: sim.domain.PitchRow(f_sub1.row),
+                    channel: sim.domain.PitchChannel(f_sub1.ch),
+                },
+                role: f_sub1.role,
+            },
+        })
+    }
+    if slots.len() == 10 && bench.len() >= 2 {
+        let f_sub2 = formation[6]
+        rules.push(sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition {
+                from_minute: 68,
+                to_minute: 90,
+                score: .Trailing,
+            },
+            action: .Substitute {
+                off_starter: slots[6].player_id,
+                on_bench: bench[1],
+                zone: sim.domain.PitchZone {
+                    row: sim.domain.PitchRow(f_sub2.row),
+                    channel: sim.domain.PitchChannel(f_sub2.ch),
+                },
+                role: f_sub2.role,
+            },
+        })
+    }
+
+    let draft = sim.tactics.RawMatchPlanDraft {
+        lineup: sim.domain.RawLineupDraft {
+            goalkeeper: gk_id,
+            outfield: move slots,
+            bench: move bench,
+        },
+        profile,
+        rules: move rules,
+    }
+
+    sim.tactics.parse_match_plan(club.squad_view(), move draft)?
+}
+
+/// Generates a deterministic weekly training directive for a rival club based on archetype,
+/// squad fatigue, and schedule load.
+pub fn rival_weekly_directive(
+    club: sim.domain.VerifiedClub,
+    archetype: ClubArchetype,
+    load: ScheduleLoad,
+) -> sim.season.VerifiedWeeklyDirective fails { sim.season.WeeklyParseError } {
+    let total_stam: u64 = 0
+    let count: u64 = 0
+    let rested: Vec<sim.domain.PlayerId> = []
+
+    for p in club.squad_view() {
+        let s: u8 = p.stamina
+        total_stam += s.to_u64()
+        count += 1
+        if s < 55 {
+            rested.push(p.id)
+        }
+    }
+
+    let avg_stam = if count == 0 { 100 } else { total_stam / count }
+    let focus: sim.season.TrainingFocus = if load == .Congested || avg_stam < 65 {
+        .ActiveRecovery
+    } else {
+        match archetype {
+            .HighPressPossessor => .TacticalCohesion
+            .PragmaticCounter => .DefensiveShape
+            .CompactLowBlock => .DefensiveShape
+            .WingOverloadDirect => .AttackingPatterns
+            .YouthMoneyball => .PhysicalConditioning
+        }
+    }
+    let intensity: sim.season.TrainingIntensity = if focus == .ActiveRecovery {
+        .Low
+    } else if avg_stam >= 82 {
+        .High
+    } else {
+        .Standard
+    }
+
+    sim.season.parse_weekly_directive(
+        club,
+        sim.season.RawWeeklyDirective {
+            focus,
+            intensity,
+            rested_players: move rested,
+        },
+    )?
+}
+
+/// Generates deterministic transfer orders for a rival club when a transfer window is open.
+pub fn rival_transfer_orders(
+    phase: sim.season.SeasonPhase,
+    club: sim.domain.VerifiedClub,
+    archetype: ClubArchetype,
+    pool: sim.season.TransferMarketPool,
+    mut rng: std.rand.Rng,
+) -> Vec<sim.season.VerifiedTransferOrder> {
+    match phase {
+        .SummerWindow { .. } | .WinterWindow { .. } => {}
+        .MatchWeek { .. } | .Completed => return []
+    }
+    if club.squad_size() >= sim.domain.MAX_SQUAD_SIZE {
+        return []
+    }
+
+    let budget = club.ledger_view().transfer_budget().raw
+    let wage_room = club.ledger_view().wage_headroom().raw
+    let best_listing: Option<sim.season.MarketListing> = .None
+    let best_score: u32 = 0
+
+    for listing in pool.listings_view() {
+        if club.player(listing.player.id).is_some() { continue }
+        if listing.asking_price.raw > budget { continue }
+        if listing.min_weekly_wage.raw > wage_room { continue }
+        if listing.origin is .ClubListed { seller } && seller == club.id() { continue }
+
+        let score = player_selection_score(listing.player, archetype) + rng.below(150).to_u32()
+        if score > best_score {
+            best_score = score
+            best_listing = .Some(listing)
+        }
+    }
+
+    let .Some(target) = best_listing else { return [] }
+    let bid_raw: [sim.season.RawTransferOrder; 1] = [
+        .BidForPlayer {
+            player_id: target.player.id,
+            fee: target.asking_price,
+            offered_weekly_wage: target.min_weekly_wage,
+            years: 3,
+            role: .SquadRotation,
+        },
+    ]
+    match try sim.season.parse_transfer_orders(phase, club, bid_raw) {
+        .Ok(orders) => orders
+        .Err(_) => []
+    }
+}

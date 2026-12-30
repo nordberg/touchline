@@ -1,0 +1,128 @@
+namespace sim.rivals
+
+priv fn rival_test_club(
+    club_raw: u16,
+    injured_outfield: u32,
+    suspended_gk: u32,
+) -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad: Vec<sim.domain.Player> = []
+    let contracts: Vec<sim.domain.Contract> = []
+    for i in 0u32..20u32 {
+        let pid = 1_000 + i
+        let is_gk = i < 2
+        let avail: sim.domain.Availability = if is_gk && i < suspended_gk {
+            .Suspended { matches_remaining: 1 }
+        } else if !is_gk && (i - 2) < injured_outfield {
+            .Injured { weeks_remaining: 2 }
+        } else {
+            .Available
+        }
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: pid },
+            is_goalkeeper: is_gk,
+            age: (20 + (i % 12)).to_u8(),
+            defending: sim.domain.Rating((65 + (i % 20)).to_u8()),
+            passing: sim.domain.Rating((65 + ((i * 3) % 20)).to_u8()),
+            finishing: sim.domain.Rating((65 + ((i * 5) % 20)).to_u8()),
+            pressing: sim.domain.Rating((65 + ((i * 7) % 20)).to_u8()),
+            pace: sim.domain.Rating((65 + ((i * 11) % 20)).to_u8()),
+            goalkeeping: if is_gk { 80 } else { 18 },
+            composure: 72,
+            aerial: 72,
+            tactical_iq: 74,
+            stamina: sim.domain.Percentage((50 + (i * 2)).to_u8()),
+            morale: 78,
+            availability: avail,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
+        })
+        contracts.push(sim.domain.Contract {
+            player_id: sim.domain.PlayerId { raw: pid },
+            weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+            years_remaining: 3,
+            role: .FirstTeam,
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: club_raw },
+        name: "Rival $club_raw",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 20_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 70,
+    })?
+}
+
+priv fn all_archetypes() -> [ClubArchetype; 5] {
+    [
+        .HighPressPossessor,
+        .PragmaticCounter,
+        .CompactLowBlock,
+        .WingOverloadDirect,
+        .YouthMoneyball,
+    ]
+}
+
+test "all 5 archetypes produce 100% legal VerifiedMatchPlans even under maximum injury/suspension crisis" (seed: u64, mut tape: std.Tape) {
+    // 20-player squad (2 GKs, 18 outfielders): up to 8 outfielders injured + 1 GK suspended leaves exactly 11 fit!
+    let injured_outfield = tape.uint_span(0, 8).to_u32()
+    let suspended_gk = tape.uint_span(0, 1).to_u32()
+    let club = rival_test_club(5, injured_outfield, suspended_gk)?
+    let opp_profile = sim.tactics.TacticalProfile {
+        press: .HighPress,
+        progression: .PatientPossession,
+        focus: .BalancedWidth,
+    }
+
+    for arch in all_archetypes() {
+        let plan = rival_match_plan(club, arch, opp_profile)?
+        assert plan.lineup_view().outfield_slots().len() == 10
+        assert plan.rules_slice().len() <= sim.tactics.MAX_TOUCHLINE_RULES
+
+        let dir_norm = rival_weekly_directive(club, arch, .Normal)?
+        let dir_cong = rival_weekly_directive(club, arch, .Congested)?
+        assert dir_cong.focus() == .ActiveRecovery
+        assert dir_norm.rested_slice().len() <= club.squad_size()
+    }
+}
+
+test "rival_transfer_orders returns empty outside transfer windows and valid orders when open" {
+    let club = rival_test_club(7, 0, 0)?
+    let target = sim.domain.Player {
+        id: sim.domain.PlayerId { raw: 9_001 },
+        is_goalkeeper: false,
+        age: 21,
+        defending: 78,
+        passing: 80,
+        finishing: 79,
+        pressing: 82,
+        pace: 84,
+        goalkeeping: 18,
+        composure: 75,
+        aerial: 72,
+        tactical_iq: 77,
+        stamina: 95,
+        morale: 80,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Left,
+    }
+    let pool = sim.season.TransferMarketPool.new([
+        sim.season.MarketListing {
+            player: target,
+            origin: .ExternalMarket,
+            asking_price: sim.domain.MoneyEur { raw: 5_000_000 },
+            min_weekly_wage: sim.domain.MoneyEur { raw: 25_000 },
+        },
+    ])
+    let rng = std.rand.seeded(123)
+
+    let closed = rival_transfer_orders(.MatchWeek { round: 10 }, club, .YouthMoneyball, pool, mut rng)
+    assert closed.len() == 0
+
+    let open = rival_transfer_orders(.SummerWindow { week: 1 }, club, .YouthMoneyball, pool, mut rng)
+    assert open.len() == 1
+    assert open[0].club_id() == club.id()
+}
