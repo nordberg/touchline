@@ -49,12 +49,29 @@ pub enum ScoreCondition {
     TrailingByAtLeast { goals: u8 }
 }
 
+/// Red-card state predicate for touchline triggers (replaces ad-hoc boolean flags).
+@derive(Copy, Eq, Show)
+pub enum RedCardCondition {
+    Any
+    TeamReduced
+    OpponentReduced
+}
+
+/// Stamina threshold predicate naming a player and a percentage ceiling.
+@derive(Copy, Eq, Show)
+pub struct StaminaThreshold {
+    pub player_id: sim.domain.PlayerId
+    pub below: sim.domain.Percentage
+}
+
 /// Declarative predicate evaluated deterministically at possession boundaries.
 @derive(Copy, Eq, Show)
 pub struct TriggerCondition {
     pub from_minute: sim.domain.MatchMinute
     pub to_minute: sim.domain.MatchMinute
     pub score: ScoreCondition
+    pub red_card_filter: RedCardCondition = .Any
+    pub stamina_below: Option<StaminaThreshold> = .None
 }
 
 /// Touchline action executed at most once when its trigger condition holds.
@@ -64,6 +81,16 @@ pub enum TouchlineAction {
     Substitute {
         off_starter: sim.domain.PlayerId
         on_bench: sim.domain.PlayerId
+        zone: sim.domain.PitchZone
+        role: sim.domain.OutfieldRole
+    }
+    SwapRoles {
+        player_a: sim.domain.PlayerId
+        player_b: sim.domain.PlayerId
+    }
+    /// Rebalances an on-pitch outfielder into a vacated zone/role after a sending-off.
+    RemoveSentOffSlot {
+        reposition_player: sim.domain.PlayerId
         zone: sim.domain.PitchZone
         role: sim.domain.OutfieldRole
     }
@@ -92,6 +119,9 @@ pub enum MatchPlanParseError {
     TooManyPlannedSubstitutions { count: u64 }
     SubOffNotStarter { player_id: sim.domain.PlayerId }
     SubOnNotBench { player_id: sim.domain.PlayerId }
+    DuplicateSubOn { player_id: sim.domain.PlayerId }
+    InvalidSwapPlayers { player_a: sim.domain.PlayerId, player_b: sim.domain.PlayerId }
+    InvalidRebalancePlayer { player_id: sim.domain.PlayerId }
 }
 
 /// Proof-carrying pre-match plan ready for the match engine (private fields seal construction to `sim.tactics`).
@@ -116,8 +146,13 @@ pub fn VerifiedMatchPlan.rules_slice(plan: VerifiedMatchPlan) -> [TouchlineRule]
     plan.rules
 }
 
+priv fn is_matchday_outfielder(lineup: sim.domain.VerifiedLineup, player_id: sim.domain.PlayerId) -> bool {
+    if lineup.goalkeeper() == player_id { return false }
+    lineup.is_starter(player_id) || lineup.is_on_bench(player_id)
+}
+
 /// Parses an untrusted `RawMatchPlanDraft` into a `VerifiedMatchPlan`, enforcing rule bounds,
-/// valid minute windows, 5-substitution FIFA cap, and starter/bench membership of all planned subs.
+/// valid minute windows, 5-substitution FIFA cap, unique bench entries, and player membership.
 pub fn parse_match_plan(squad: [sim.domain.Player], move draft: RawMatchPlanDraft) -> VerifiedMatchPlan fails { MatchPlanParseError } {
     if draft.rules.len() > MAX_TOUCHLINE_RULES {
         fail MatchPlanParseError.TooManyRules { count: draft.rules.len() }
@@ -128,22 +163,42 @@ pub fn parse_match_plan(squad: [sim.domain.Player], move draft: RawMatchPlanDraf
     }
 
     let sub_count: u64 = 0
+    let used_subs = Set.new<sim.domain.PlayerId>()
     for rule in draft.rules {
         let from_raw: u8 = rule.condition.from_minute
         let to_raw: u8 = rule.condition.to_minute
         if from_raw > to_raw {
             fail MatchPlanParseError.InvertedMinuteWindow { from_min: from_raw, to_min: to_raw }
         }
-        if rule.action is .Substitute { off_starter, on_bench, .. } {
-            sub_count += 1
-            if sub_count > 5 {
-                fail MatchPlanParseError.TooManyPlannedSubstitutions { count: sub_count }
+        match rule.action {
+            .ShiftTactics { .. } => {}
+            .Substitute { off_starter, on_bench, .. } => {
+                sub_count += 1
+                if sub_count > 5 {
+                    fail MatchPlanParseError.TooManyPlannedSubstitutions { count: sub_count }
+                }
+                if !lineup.is_starter(off_starter) || lineup.goalkeeper() == off_starter {
+                    fail MatchPlanParseError.SubOffNotStarter { player_id: off_starter }
+                }
+                if !lineup.is_on_bench(on_bench) {
+                    fail MatchPlanParseError.SubOnNotBench { player_id: on_bench }
+                }
+                if !used_subs.insert(on_bench) {
+                    fail MatchPlanParseError.DuplicateSubOn { player_id: on_bench }
+                }
             }
-            if !lineup.is_starter(off_starter) || lineup.goalkeeper() == off_starter {
-                fail MatchPlanParseError.SubOffNotStarter { player_id: off_starter }
+            .SwapRoles { player_a, player_b } => {
+                if player_a == player_b
+                    || !is_matchday_outfielder(lineup, player_a)
+                    || !is_matchday_outfielder(lineup, player_b)
+                {
+                    fail MatchPlanParseError.InvalidSwapPlayers { player_a, player_b }
+                }
             }
-            if !lineup.is_on_bench(on_bench) {
-                fail MatchPlanParseError.SubOnNotBench { player_id: on_bench }
+            .RemoveSentOffSlot { reposition_player, .. } => {
+                if !is_matchday_outfielder(lineup, reposition_player) {
+                    fail MatchPlanParseError.InvalidRebalancePlayer { player_id: reposition_player }
+                }
             }
         }
     }

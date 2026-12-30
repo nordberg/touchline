@@ -1,0 +1,543 @@
+namespace sim.tactics
+
+/// FIFA maximum substitutions per match.
+pub const MAX_SUBSTITUTIONS: u8 = 5
+
+/// FIFA maximum in-play substitution stoppage windows per match (half-time subs consume 0 windows).
+pub const MAX_SUB_WINDOWS: u8 = 3
+
+/// Minimum outfielders remaining on the pitch before a match would be abandoned (7 outfielders + 1 GK).
+pub const MIN_OUTFIELD_ON_PITCH: u64 = 7
+
+/// Mutually exclusive disciplinary state for a matchday player (no overlapping yellow/red booleans).
+@derive(Copy, Eq, Show)
+pub enum CardState {
+    Clean
+    Yellow
+    Red
+}
+
+/// Mutually exclusive match participation status; prevents sent-off or subbed-off players returning.
+@derive(Copy, Eq, Show)
+pub enum PitchStatus {
+    OnPitch
+    OnBench
+    SubstitutedOff
+    SentOff
+    InjuredOff
+}
+
+/// Authoritative live match state for a single matchday player.
+@derive(Copy, Eq, Show)
+pub struct MatchPlayerState {
+    pub player: sim.domain.Player
+    pub stamina: sim.domain.Percentage
+    pub card: CardState
+    pub status: PitchStatus
+    pub minutes_played: u8
+}
+
+/// Reason a matching touchline rule degraded safely to a recorded no-op.
+@derive(Copy, Eq, Show)
+pub enum RuleSkippedReason {
+    SubQuotaExhausted
+    SubWindowsExhausted
+    PlayerNotOnPitch
+    SubNotOnBench
+}
+
+/// Outcome of a single touchline rule trigger evaluation.
+@derive(Copy, Eq, Show)
+pub enum RuleOutcome {
+    Executed
+    Skipped { reason: RuleSkippedReason }
+}
+
+/// Trace entry emitted whenever a touchline rule's condition matches.
+@derive(Copy, Eq, Show)
+pub struct RuleExecutionRecord {
+    pub rule_index: u8
+    pub minute: sim.domain.MatchMinute
+    pub outcome: RuleOutcome
+}
+
+/// Live matchday roster initialized from a `VerifiedMatchPlan`, encapsulating active on-pitch
+/// outfield slots (10 down to 7 on red cards), live player stamina/cards/status, FIFA substitution
+/// quota (`<= 5`) and stoppage-window (`<= 3`) tracking, and once-only rule firing bitmask.
+pub struct ActiveMatchRoster {
+    priv gk_id: sim.domain.PlayerId
+    priv outfield: Vec<sim.domain.OutfieldSlot>
+    priv bench: Vec<sim.domain.PlayerId>
+    priv players: Vec<MatchPlayerState>
+    priv profile: TacticalProfile
+    priv rules: Vec<TouchlineRule>
+    priv fired_rules_mask: u8
+    priv subs_used: u8
+    priv sub_windows_used: u8
+    priv rule_trace: Vec<RuleExecutionRecord>
+}
+
+priv fn lookup_squad_player(squad: [sim.domain.Player], id: sim.domain.PlayerId) -> Option<sim.domain.Player> {
+    for p in squad {
+        if p.id == id { return .Some(p) }
+    }
+    .None
+}
+
+priv fn find_player_state_idx(players: [MatchPlayerState], id: sim.domain.PlayerId) -> Option<u64> {
+    for i in 0..players.len() {
+        if players[i].player.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_outfield_slot_idx(outfield: [sim.domain.OutfieldSlot], id: sim.domain.PlayerId) -> Option<u64> {
+    for i in 0..outfield.len() {
+        if outfield[i].player_id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_bench_idx(bench: [sim.domain.PlayerId], id: sim.domain.PlayerId) -> Option<u64> {
+    for i in 0..bench.len() {
+        if bench[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Initializes a live `ActiveMatchRoster` from a verified pre-match plan and the club's squad.
+pub fn ActiveMatchRoster.from_plan(
+    squad: [sim.domain.Player],
+    plan: VerifiedMatchPlan,
+) -> ActiveMatchRoster {
+    let lineup = plan.lineup_view()
+    let gk_id = lineup.goalkeeper()
+    let outfield_slice = lineup.outfield_slots()
+    let bench_slice = lineup.bench_ids()
+
+    let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(outfield_slice.len())
+    for slot in outfield_slice {
+        outfield.push(slot)
+    }
+
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(bench_slice.len())
+    for id in bench_slice {
+        bench.push(id)
+    }
+
+    let players = Vec.with_capacity<MatchPlayerState>(1 + outfield.len() + bench.len())
+    if lookup_squad_player(squad, gk_id) is .Some(gk) {
+        players.push(MatchPlayerState {
+            player: gk,
+            stamina: gk.stamina,
+            card: .Clean,
+            status: .OnPitch,
+            minutes_played: 0,
+        })
+    }
+    for slot in outfield {
+        if lookup_squad_player(squad, slot.player_id) is .Some(p) {
+            players.push(MatchPlayerState {
+                player: p,
+                stamina: p.stamina,
+                card: .Clean,
+                status: .OnPitch,
+                minutes_played: 0,
+            })
+        }
+    }
+    for b_id in bench {
+        if lookup_squad_player(squad, b_id) is .Some(p) {
+            players.push(MatchPlayerState {
+                player: p,
+                stamina: p.stamina,
+                card: .Clean,
+                status: .OnBench,
+                minutes_played: 0,
+            })
+        }
+    }
+
+    let rules_slice = plan.rules_slice()
+    let rules = Vec.with_capacity<TouchlineRule>(rules_slice.len())
+    for r in rules_slice {
+        rules.push(r)
+    }
+
+    ActiveMatchRoster {
+        gk_id,
+        outfield: move outfield,
+        bench: move bench,
+        players: move players,
+        profile: plan.initial_profile(),
+        rules: move rules,
+        fired_rules_mask: 0,
+        subs_used: 0,
+        sub_windows_used: 0,
+        rule_trace: [],
+    }
+}
+
+/// Active goalkeeper's ID.
+pub fn ActiveMatchRoster.goalkeeper_id(roster: ActiveMatchRoster) -> sim.domain.PlayerId {
+    roster.gk_id
+}
+
+/// Active goalkeeper's live state (if present in the matchday roster).
+pub fn ActiveMatchRoster.goalkeeper_state(roster: ActiveMatchRoster) -> Option<MatchPlayerState> {
+    if find_player_state_idx(roster.players, roster.gk_id) is .Some(i) {
+        .Some(roster.players[i])
+    } else {
+        .None
+    }
+}
+
+/// Read-only view of currently active outfield slots (`7..=10` players).
+pub fn ActiveMatchRoster.outfield_slots(roster: ActiveMatchRoster) -> [sim.domain.OutfieldSlot] {
+    roster.outfield
+}
+
+/// Read-only view of unused bench players eligible for substitution.
+pub fn ActiveMatchRoster.bench_ids(roster: ActiveMatchRoster) -> [sim.domain.PlayerId] {
+    roster.bench
+}
+
+/// Read-only view of all matchday player states.
+pub fn ActiveMatchRoster.players_view(roster: ActiveMatchRoster) -> [MatchPlayerState] {
+    roster.players
+}
+
+/// Live state for a specific matchday player, if present.
+pub fn ActiveMatchRoster.player_state(roster: ActiveMatchRoster, id: sim.domain.PlayerId) -> Option<MatchPlayerState> {
+    if find_player_state_idx(roster.players, id) is .Some(i) {
+        .Some(roster.players[i])
+    } else {
+        .None
+    }
+}
+
+/// Active tactical profile.
+pub fn ActiveMatchRoster.profile(roster: ActiveMatchRoster) -> TacticalProfile {
+    roster.profile
+}
+
+/// Total substitutions used so far (`0..=5`).
+pub fn ActiveMatchRoster.subs_used(roster: ActiveMatchRoster) -> u8 {
+    roster.subs_used
+}
+
+/// Total in-play substitution stoppage windows used so far (`0..=3`).
+pub fn ActiveMatchRoster.sub_windows_used(roster: ActiveMatchRoster) -> u8 {
+    roster.sub_windows_used
+}
+
+/// Bitmask of rules that have already triggered (each rule bit fires at most once).
+pub fn ActiveMatchRoster.fired_rules_mask(roster: ActiveMatchRoster) -> u8 {
+    roster.fired_rules_mask
+}
+
+/// Derived count of red cards received by this team (computed from player states, never cached).
+pub fn ActiveMatchRoster.red_card_count(roster: ActiveMatchRoster) -> u8 {
+    let count: u8 = 0
+    for ps in roster.players {
+        if ps.card == .Red {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Read-only view of the trigger execution trace.
+pub fn ActiveMatchRoster.rule_trace_view(roster: ActiveMatchRoster) -> [RuleExecutionRecord] {
+    roster.rule_trace
+}
+
+/// Updates a player's live stamina (clamped to `Percentage`).
+pub fn ActiveMatchRoster.set_player_stamina(
+    mut roster: ActiveMatchRoster,
+    player_id: sim.domain.PlayerId,
+    stamina: sim.domain.Percentage,
+) {
+    if find_player_state_idx(roster.players, player_id) is .Some(i) {
+        roster.players[i] = MatchPlayerState { stamina, ..roster.players[i] }
+    }
+}
+
+/// Drains stamina from every currently on-pitch player by `amount` (clamped at 0).
+pub fn ActiveMatchRoster.drain_on_pitch_stamina(mut roster: ActiveMatchRoster, amount: u8) {
+    for i in 0..roster.players.len() {
+        if roster.players[i].status == .OnPitch {
+            let cur: u8 = roster.players[i].stamina
+            let next_raw: u8 = if cur > amount { cur - amount } else { 0 }
+            let next_stam = sim.domain.Percentage(next_raw)
+            roster.players[i] = MatchPlayerState { stamina: next_stam, ..roster.players[i] }
+        }
+    }
+}
+
+/// Increments `minutes_played` for every currently on-pitch player (capped at 120).
+pub fn ActiveMatchRoster.add_on_pitch_minutes(mut roster: ActiveMatchRoster, delta: u8) {
+    for i in 0..roster.players.len() {
+        if roster.players[i].status == .OnPitch {
+            let cur = roster.players[i].minutes_played.to_u16()
+            let next = std.num.min(cur + delta.to_u16(), 120u16).to_u8()
+            roster.players[i] = MatchPlayerState { minutes_played: next, ..roster.players[i] }
+        }
+    }
+}
+
+priv fn remove_from_outfield(mut roster: ActiveMatchRoster, player_id: sim.domain.PlayerId) {
+    if roster.outfield.len() <= MIN_OUTFIELD_ON_PITCH { return }
+    if find_outfield_slot_idx(roster.outfield, player_id) is .Some(idx) {
+        let _ = roster.outfield.try_remove(idx)
+    }
+}
+
+/// Issues a direct red card to `player_id`, removing them from the pitch (down to 7 outfielders)
+/// and marking them `.SentOff` so they can never re-enter. Returns true if newly sent off.
+pub fn ActiveMatchRoster.apply_red_card(mut roster: ActiveMatchRoster, player_id: sim.domain.PlayerId) -> bool {
+    let .Some(i) = find_player_state_idx(roster.players, player_id) else { return false }
+    if roster.players[i].status != .OnPitch { return false }
+    roster.players[i] = MatchPlayerState {
+        card: .Red,
+        status: .SentOff,
+        ..roster.players[i]
+    }
+    if player_id != roster.gk_id {
+        remove_from_outfield(mut roster, player_id)
+    }
+    true
+}
+
+/// Issues a yellow card to `player_id`. A second yellow upgrades to a red card and sends the
+/// player off. Returns the player's resulting `CardState`.
+pub fn ActiveMatchRoster.apply_yellow_card(mut roster: ActiveMatchRoster, player_id: sim.domain.PlayerId) -> CardState {
+    let .Some(i) = find_player_state_idx(roster.players, player_id) else { return .Clean }
+    if roster.players[i].status != .OnPitch { return roster.players[i].card }
+    match roster.players[i].card {
+        .Clean => {
+            roster.players[i] = MatchPlayerState { card: .Yellow, ..roster.players[i] }
+            .Yellow
+        }
+        .Yellow => {
+            let _ = roster.apply_red_card(player_id)
+            .Red
+        }
+        .Red => .Red
+    }
+}
+
+/// Marks an on-pitch player as injured off and removes them from the active outfield slots.
+pub fn ActiveMatchRoster.apply_injury(mut roster: ActiveMatchRoster, player_id: sim.domain.PlayerId) -> bool {
+    let .Some(i) = find_player_state_idx(roster.players, player_id) else { return false }
+    if roster.players[i].status != .OnPitch { return false }
+    roster.players[i] = MatchPlayerState { status: .InjuredOff, ..roster.players[i] }
+    if player_id != roster.gk_id {
+        remove_from_outfield(mut roster, player_id)
+    }
+    true
+}
+
+/// Applies a verified half-time tactical change and substitutions.
+/// Per IFAB rules, half-time substitutions count toward the 5-sub match quota but consume 0 of
+/// the 3 in-play stoppage windows.
+pub fn ActiveMatchRoster.apply_half_time_revision(
+    mut roster: ActiveMatchRoster,
+    next_profile: Option<TacticalProfile>,
+    subs: [(sim.domain.PlayerId, sim.domain.PlayerId, sim.domain.PitchZone, sim.domain.OutfieldRole)],
+) {
+    if next_profile is .Some(p) {
+        roster.profile = p
+    }
+    for sub in subs {
+        if roster.subs_used >= MAX_SUBSTITUTIONS { break }
+        let off_id = sub.0
+        let on_id = sub.1
+        let zone = sub.2
+        let role = sub.3
+        let _ = execute_substitution(mut roster, off_id, on_id, zone, role)
+    }
+}
+
+priv fn score_matches(cond: ScoreCondition, score_diff: i8) -> bool {
+    match cond {
+        .AnyScore => true
+        .Trailing => score_diff < 0
+        .Level => score_diff == 0
+        .Leading => score_diff > 0
+        .TrailingByAtLeast { goals } => score_diff <= -(goals.to_i8())
+    }
+}
+
+priv fn red_card_matches(
+    filter: RedCardCondition,
+    team_reds: u8,
+    opponent_reds: u8,
+) -> bool {
+    match filter {
+        .Any => true
+        .TeamReduced => team_reds > 0
+        .OpponentReduced => opponent_reds > 0
+    }
+}
+
+priv fn stamina_matches(
+    roster: ActiveMatchRoster,
+    stamina_below: Option<StaminaThreshold>,
+) -> bool {
+    let .Some(req) = stamina_below else { return true }
+    let threshold: u8 = req.below
+    let .Some(idx) = find_player_state_idx(roster.players, req.player_id) else { return false }
+    if roster.players[idx].status != .OnPitch { return false }
+    let current: u8 = roster.players[idx].stamina
+    current < threshold
+}
+
+priv fn execute_substitution(
+    mut roster: ActiveMatchRoster,
+    off_starter: sim.domain.PlayerId,
+    on_bench: sim.domain.PlayerId,
+    zone: sim.domain.PitchZone,
+    role: sim.domain.OutfieldRole,
+) -> RuleOutcome {
+    let .Some(off_slot_idx) = find_outfield_slot_idx(roster.outfield, off_starter) else {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    let .Some(off_p_idx) = find_player_state_idx(roster.players, off_starter) else {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    if roster.players[off_p_idx].status != .OnPitch {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    let .Some(bench_idx) = find_bench_idx(roster.bench, on_bench) else {
+        return .Skipped { reason: .SubNotOnBench }
+    }
+    let .Some(on_p_idx) = find_player_state_idx(roster.players, on_bench) else {
+        return .Skipped { reason: .SubNotOnBench }
+    }
+    if roster.players[on_p_idx].status != .OnBench {
+        return .Skipped { reason: .SubNotOnBench }
+    }
+
+    roster.outfield[off_slot_idx] = sim.domain.OutfieldSlot {
+        player_id: on_bench,
+        zone,
+        role,
+    }
+    let _ = roster.bench.try_remove(bench_idx)
+    roster.players[off_p_idx] = MatchPlayerState { status: .SubstitutedOff, ..roster.players[off_p_idx] }
+    roster.players[on_p_idx] = MatchPlayerState { status: .OnPitch, ..roster.players[on_p_idx] }
+    roster.subs_used += 1
+    .Executed
+}
+
+priv fn execute_swap_roles(
+    mut roster: ActiveMatchRoster,
+    player_a: sim.domain.PlayerId,
+    player_b: sim.domain.PlayerId,
+) -> RuleOutcome {
+    let .Some(idx_a) = find_outfield_slot_idx(roster.outfield, player_a) else {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    let .Some(idx_b) = find_outfield_slot_idx(roster.outfield, player_b) else {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    let slot_a = roster.outfield[idx_a]
+    let slot_b = roster.outfield[idx_b]
+    roster.outfield[idx_a] = sim.domain.OutfieldSlot {
+        player_id: slot_a.player_id,
+        zone: slot_b.zone,
+        role: slot_b.role,
+    }
+    roster.outfield[idx_b] = sim.domain.OutfieldSlot {
+        player_id: slot_b.player_id,
+        zone: slot_a.zone,
+        role: slot_a.role,
+    }
+    .Executed
+}
+
+priv fn execute_rebalance_slot(
+    mut roster: ActiveMatchRoster,
+    reposition_player: sim.domain.PlayerId,
+    zone: sim.domain.PitchZone,
+    role: sim.domain.OutfieldRole,
+) -> RuleOutcome {
+    let .Some(idx) = find_outfield_slot_idx(roster.outfield, reposition_player) else {
+        return .Skipped { reason: .PlayerNotOnPitch }
+    }
+    roster.outfield[idx] = sim.domain.OutfieldSlot {
+        player_id: reposition_player,
+        zone,
+        role,
+    }
+    .Executed
+}
+
+/// Evaluates all unfired touchline rules in index order at a possession boundary.
+/// Each rule fires at most once (tracked in `fired_rules_mask`), multiple substitutions in the same
+/// call share one stoppage window, and rules targeting players who already left the pitch degrade
+/// deterministically to a recorded skip. Returns the count of newly executed rules.
+pub fn evaluate_triggers(
+    mut roster: ActiveMatchRoster,
+    minute: sim.domain.MatchMinute,
+    score_diff: i8,
+    opponent_red_cards: u8,
+) -> u8 {
+    let min_raw: u8 = minute
+    let team_reds = roster.red_card_count()
+    let executed_count: u8 = 0
+    let subs_this_window: u8 = 0
+
+    for i in 0..roster.rules.len() {
+        let bit: u8 = 1u8 << i.to_u8()
+        if (roster.fired_rules_mask & bit) != 0 { continue }
+
+        let rule = roster.rules[i]
+        let from_raw: u8 = rule.condition.from_minute
+        let to_raw: u8 = rule.condition.to_minute
+        if min_raw < from_raw || min_raw > to_raw { continue }
+        if !score_matches(rule.condition.score, score_diff) { continue }
+        if !red_card_matches(rule.condition.red_card_filter, team_reds, opponent_red_cards) { continue }
+        if !stamina_matches(roster, rule.condition.stamina_below) { continue }
+
+        roster.fired_rules_mask |= bit
+        let outcome: RuleOutcome = match rule.action {
+            .ShiftTactics { next_profile } => {
+                roster.profile = next_profile
+                .Executed
+            }
+            .Substitute { off_starter, on_bench, zone, role } => {
+                if roster.subs_used >= MAX_SUBSTITUTIONS {
+                    .Skipped { reason: .SubQuotaExhausted }
+                } else if subs_this_window == 0 && roster.sub_windows_used >= MAX_SUB_WINDOWS {
+                    .Skipped { reason: .SubWindowsExhausted }
+                } else {
+                    let res = execute_substitution(mut roster, off_starter, on_bench, zone, role)
+                    if res == .Executed {
+                        if subs_this_window == 0 {
+                            roster.sub_windows_used += 1
+                        }
+                        subs_this_window += 1
+                    }
+                    res
+                }
+            }
+            .SwapRoles { player_a, player_b } => execute_swap_roles(mut roster, player_a, player_b)
+            .RemoveSentOffSlot { reposition_player, zone, role } => {
+                execute_rebalance_slot(mut roster, reposition_player, zone, role)
+            }
+        }
+
+        if outcome == .Executed {
+            executed_count += 1
+        }
+        roster.rule_trace.push(RuleExecutionRecord {
+            rule_index: i.to_u8(),
+            minute,
+            outcome,
+        })
+    }
+
+    executed_count
+}

@@ -1,0 +1,360 @@
+namespace sim.tactics
+
+priv fn tactic_player(raw_id: u32, is_gk: bool) -> sim.domain.Player {
+    sim.domain.Player {
+        id: sim.domain.PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        age: 25,
+        defending: 75,
+        passing: 75,
+        finishing: 75,
+        pressing: 75,
+        pace: 75,
+        goalkeeping: if is_gk { 82 } else { 20 },
+        composure: 74,
+        aerial: 72,
+        tactical_iq: 76,
+        stamina: 90,
+        morale: 80,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Right,
+    }
+}
+
+priv fn tactic_squad() -> Vec<sim.domain.Player> {
+    let squad = Vec.with_capacity<sim.domain.Player>(18)
+    squad.push(tactic_player(1, true))
+    for id in 2u32..=18u32 {
+        squad.push(tactic_player(id, false))
+    }
+    squad
+}
+
+priv fn tactic_lineup_draft() -> sim.domain.RawLineupDraft {
+    let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    for idx in 0u8..10u8 {
+        let row = sim.domain.PitchRow(idx / 5)
+        let ch = sim.domain.PitchChannel(idx % 5)
+        outfield.push(sim.domain.OutfieldSlot {
+            player_id: sim.domain.PlayerId { raw: 2 + idx.to_u32() },
+            zone: sim.domain.PitchZone { row, channel: ch },
+            role: .BoxToBox,
+        })
+    }
+    let bench: Vec<sim.domain.PlayerId> = [
+        sim.domain.PlayerId { raw: 12 },
+        sim.domain.PlayerId { raw: 13 },
+        sim.domain.PlayerId { raw: 14 },
+        sim.domain.PlayerId { raw: 15 },
+        sim.domain.PlayerId { raw: 16 },
+        sim.domain.PlayerId { raw: 17 },
+    ]
+    sim.domain.RawLineupDraft {
+        goalkeeper: sim.domain.PlayerId { raw: 1 },
+        outfield: move outfield,
+        bench: move bench,
+    }
+}
+
+priv fn default_profile() -> TacticalProfile {
+    TacticalProfile {
+        press: .MidBlock,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+}
+
+test "parse_match_plan rejects duplicate bench sub and invalid swap players" {
+    let squad = tactic_squad()
+    let zone = sim.domain.PitchZone { row: 2, channel: 2 }
+
+    let dup_sub_rules: Vec<TouchlineRule> = [
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 55, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 2 },
+                on_bench: sim.domain.PlayerId { raw: 12 },
+                zone,
+                role: .Winger,
+            },
+        },
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 70, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 3 },
+                on_bench: sim.domain.PlayerId { raw: 12 },
+                zone,
+                role: .Striker,
+            },
+        },
+    ]
+    let dup_res = try parse_match_plan(
+        squad,
+        RawMatchPlanDraft { lineup: tactic_lineup_draft(), profile: default_profile(), rules: move dup_sub_rules },
+    )
+    assert dup_res is .Err(MatchPlanParseError.DuplicateSubOn { player_id: sim.domain.PlayerId { raw: 12 } })
+
+    let bad_swap_rules: Vec<TouchlineRule> = [
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 45, to_minute: 90, score: .AnyScore },
+            action: .SwapRoles {
+                player_a: sim.domain.PlayerId { raw: 2 },
+                player_b: sim.domain.PlayerId { raw: 2 },
+            },
+        },
+    ]
+    let swap_res = try parse_match_plan(
+        squad,
+        RawMatchPlanDraft { lineup: tactic_lineup_draft(), profile: default_profile(), rules: move bad_swap_rules },
+    )
+    assert swap_res is .Err(MatchPlanParseError.InvalidSwapPlayers { .. })
+}
+
+test "stamina_below and SwapRoles trigger once and skip safely when starter already left pitch" {
+    let squad = tactic_squad()
+    let target_zone = sim.domain.PitchZone { row: 3, channel: 2 }
+    let rules: Vec<TouchlineRule> = [
+        TouchlineRule {
+            condition: TriggerCondition {
+                from_minute: 50,
+                to_minute: 90,
+                score: .AnyScore,
+                stamina_below: .Some(StaminaThreshold {
+                    player_id: sim.domain.PlayerId { raw: 2 },
+                    below: 55,
+                }),
+            },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 2 },
+                on_bench: sim.domain.PlayerId { raw: 12 },
+                zone: target_zone,
+                role: .Striker,
+            },
+        },
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 60, to_minute: 90, score: .AnyScore },
+            action: .SwapRoles {
+                player_a: sim.domain.PlayerId { raw: 3 },
+                player_b: sim.domain.PlayerId { raw: 4 },
+            },
+        },
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 65, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 2 },
+                on_bench: sim.domain.PlayerId { raw: 13 },
+                zone: target_zone,
+                role: .Winger,
+            },
+        },
+    ]
+
+    let plan = parse_match_plan(
+        squad,
+        RawMatchPlanDraft { lineup: tactic_lineup_draft(), profile: default_profile(), rules: move rules },
+    )?
+    let roster = ActiveMatchRoster.from_plan(squad, plan)
+
+    // At minute 55 with stamina 90, rule 0 does not fire yet.
+    assert evaluate_triggers(mut roster, 55, 0, 0) == 0
+    assert roster.subs_used() == 0
+
+    // Drop starter 2 stamina to 48 -> rule 0 fires and substitutes player 12 on.
+    roster.set_player_stamina(sim.domain.PlayerId { raw: 2 }, 48)
+    assert evaluate_triggers(mut roster, 56, 0, 0) == 1
+    assert roster.subs_used() == 1
+    assert roster.sub_windows_used() == 1
+    assert roster.fired_rules_mask() == 1
+
+    // Minute 66: rule 1 swaps players 3 & 4; rule 2 skips because player 2 already left the pitch.
+    let slot3_before = roster.outfield_slots()[1]
+    let slot4_before = roster.outfield_slots()[2]
+    assert evaluate_triggers(mut roster, 66, 0, 0) == 1
+    assert roster.outfield_slots()[1].zone == slot4_before.zone
+    assert roster.outfield_slots()[2].zone == slot3_before.zone
+    assert roster.subs_used() == 1
+    assert roster.fired_rules_mask() == 7
+
+    let trace = roster.rule_trace_view()
+    assert trace.len() == 3
+    assert trace[2].outcome == .Skipped { reason: .PlayerNotOnPitch }
+
+    // Re-evaluating later never fires any rule a second time.
+    assert evaluate_triggers(mut roster, 80, -1, 0) == 0
+    assert roster.rule_trace_view().len() == 3
+}
+
+test "red card removes slot, blocks sub-off, triggers TeamReduced rebalance, and half-time subs use 0 windows" {
+    let squad = tactic_squad()
+    let rebalance_zone = sim.domain.PitchZone { row: 0, channel: 2 }
+    let rules: Vec<TouchlineRule> = [
+        TouchlineRule {
+            condition: TriggerCondition {
+                from_minute: 1,
+                to_minute: 90,
+                score: .AnyScore,
+                red_card_filter: .TeamReduced,
+            },
+            action: .RemoveSentOffSlot {
+                reposition_player: sim.domain.PlayerId { raw: 11 },
+                zone: rebalance_zone,
+                role: .CenterBack,
+            },
+        },
+        TouchlineRule {
+            condition: TriggerCondition { from_minute: 1, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 5 },
+                on_bench: sim.domain.PlayerId { raw: 12 },
+                zone: rebalance_zone,
+                role: .HoldingMid,
+            },
+        },
+    ]
+
+    let plan = parse_match_plan(
+        squad,
+        RawMatchPlanDraft { lineup: tactic_lineup_draft(), profile: default_profile(), rules: move rules },
+    )?
+    let roster = ActiveMatchRoster.from_plan(squad, plan)
+
+    // Two yellows send player 5 off.
+    assert roster.apply_yellow_card(sim.domain.PlayerId { raw: 5 }) == .Yellow
+    assert roster.apply_yellow_card(sim.domain.PlayerId { raw: 5 }) == .Red
+    assert roster.outfield_slots().len() == 9
+    assert roster.red_card_count() == 1
+    assert roster.player_state(sim.domain.PlayerId { raw: 5 }) is .Some(ps) && ps.status == .SentOff
+
+    // Rule 0 rebalances player 11 to CB; rule 1 skips because player 5 was sent off.
+    assert evaluate_triggers(mut roster, 35, 0, 0) == 1
+    assert roster.subs_used() == 0
+    assert roster.outfield_slots().len() == 9
+
+    // Half-time substitution consumes 1 sub quota but 0 in-play stoppage windows.
+    roster.apply_half_time_revision(
+        .Some(TacticalProfile { press: .LowBlock, progression: .VerticalCounter, focus: .CentralThrough }),
+        [(sim.domain.PlayerId { raw: 2 }, sim.domain.PlayerId { raw: 13 }, rebalance_zone, .CenterBack)],
+    )
+    assert roster.subs_used() == 1
+    assert roster.sub_windows_used() == 0
+    assert roster.profile().press == .LowBlock
+}
+
+test "randomized match trigger sequences obey 5-sub, 3-window, once-only, and red-card invariants" (seed: u64, mut tape: std.Tape) {
+    let squad = tactic_squad()
+    let rule_count = tape.pick(9)
+    let rules = Vec.with_capacity<TouchlineRule>(rule_count)
+    let planned_subs: u64 = 0
+    let used_bench = Set.new<u32>()
+
+    for _ in 0..rule_count {
+        let from_raw = tape.uint_span(1, 85).to_u8()
+        let to_raw = tape.uint_span(from_raw.to_u64(), 90).to_u8()
+        let score: ScoreCondition = match tape.pick(4) {
+            0 => .AnyScore
+            1 => .Trailing
+            2 => .Level
+            _ => .Leading
+        }
+        let red_filter: RedCardCondition = match tape.pick(3) {
+            0 => .Any
+            1 => .TeamReduced
+            _ => .OpponentReduced
+        }
+        let cond = TriggerCondition {
+            from_minute: sim.domain.MatchMinute(from_raw),
+            to_minute: sim.domain.MatchMinute(to_raw),
+            score,
+            red_card_filter: red_filter,
+        }
+        let action_kind = tape.pick(4)
+        if action_kind == 0 && planned_subs < 5 {
+            let bench_raw = tape.uint_span(12, 17).to_u32()
+            if used_bench.insert(bench_raw) {
+                planned_subs += 1
+                let starter_raw = tape.uint_span(2, 11).to_u32()
+                rules.push(TouchlineRule {
+                    condition: cond,
+                    action: .Substitute {
+                        off_starter: sim.domain.PlayerId { raw: starter_raw },
+                        on_bench: sim.domain.PlayerId { raw: bench_raw },
+                        zone: sim.domain.PitchZone { row: 2, channel: 2 },
+                        role: .BoxToBox,
+                    },
+                })
+                continue
+            }
+        }
+        if action_kind == 1 {
+            let a = tape.uint_span(2, 11).to_u32()
+            let b = if a == 11 { 2u32 } else { a + 1 }
+            rules.push(TouchlineRule {
+                condition: cond,
+                action: .SwapRoles {
+                    player_a: sim.domain.PlayerId { raw: a },
+                    player_b: sim.domain.PlayerId { raw: b },
+                },
+            })
+        } else if action_kind == 2 {
+            let p = tape.uint_span(2, 11).to_u32()
+            rules.push(TouchlineRule {
+                condition: cond,
+                action: .RemoveSentOffSlot {
+                    reposition_player: sim.domain.PlayerId { raw: p },
+                    zone: sim.domain.PitchZone { row: 1, channel: 2 },
+                    role: .HoldingMid,
+                },
+            })
+        } else {
+            rules.push(TouchlineRule {
+                condition: cond,
+                action: .ShiftTactics {
+                    next_profile: TacticalProfile {
+                        press: .HighPress,
+                        progression: .VerticalCounter,
+                        focus: .HalfSpaces,
+                    },
+                },
+            })
+        }
+    }
+
+    let plan = parse_match_plan(
+        squad,
+        RawMatchPlanDraft { lineup: tactic_lineup_draft(), profile: default_profile(), rules: move rules },
+    )?
+    let roster = ActiveMatchRoster.from_plan(squad, plan)
+    let sent_off_ids = Set.new<sim.domain.PlayerId>()
+
+    let steps = tape.uint_span(5, 25)
+    let prev_mask: u8 = 0
+    for s in 0..steps {
+        let min_raw = std.num.min(1 + s * 4, 90).to_u8()
+        if tape.pick(6) == 0 && roster.outfield_slots().len() > MIN_OUTFIELD_ON_PITCH {
+            let victim = roster.outfield_slots()[tape.pick(roster.outfield_slots().len())].player_id
+            if roster.apply_red_card(victim) {
+                let _ = sent_off_ids.insert(victim)
+            }
+        }
+        let score_diff = (tape.pick(5).to_i8()) - 2
+        let opp_reds = tape.pick(2).to_u8()
+        let _ = evaluate_triggers(mut roster, sim.domain.MatchMinute(min_raw), score_diff, opp_reds)
+
+        // Core invariants after every single evaluation step:
+        assert roster.subs_used() <= MAX_SUBSTITUTIONS
+        assert roster.sub_windows_used() <= MAX_SUB_WINDOWS
+        assert roster.outfield_slots().len() >= MIN_OUTFIELD_ON_PITCH
+        assert roster.outfield_slots().len() <= 10
+        // Fired bitmask is monotonically non-decreasing (no rule ever unfires or re-fires).
+        assert (roster.fired_rules_mask() & prev_mask) == prev_mask
+        prev_mask = roster.fired_rules_mask()
+        // No sent-off player can ever appear back on the pitch.
+        for slot in roster.outfield_slots() {
+            assert !sent_off_ids.contains(slot.player_id)
+        }
+    }
+
+    // Trace length can never exceed the number of rules in the plan.
+    assert roster.rule_trace_view().len() <= rule_count
+}
