@@ -62,3 +62,515 @@ pub fn StandingRow.record_result(row: StandingRow, scored: u8, conceded: u8) -> 
         goals_against: row.goals_against + conceded.to_u16(),
     }
 }
+
+/// 20x20 head-to-head points matrix used as the fourth tie-breaker in league standings.
+@derive(Eq, Show)
+pub struct HeadToHeadTable {
+    priv club_ids: [sim.domain.ClubId; 20]
+    priv points: [u8; 400]
+}
+
+/// Initializes a zeroed head-to-head matrix for 20 clubs.
+pub fn HeadToHeadTable.zero(club_ids: [sim.domain.ClubId; 20]) -> HeadToHeadTable {
+    HeadToHeadTable {
+        club_ids,
+        points: [0; 400],
+    }
+}
+
+priv fn h2h_club_slot(ids: [sim.domain.ClubId; 20], target: sim.domain.ClubId) -> Option<u64> {
+    for i in 0u64..20u64 {
+        if ids[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Records a fixture result into both directions of the head-to-head matrix.
+pub fn HeadToHeadTable.record_match(
+    mut h2h: HeadToHeadTable,
+    home: sim.domain.ClubId,
+    away: sim.domain.ClubId,
+    home_goals: u8,
+    away_goals: u8,
+) {
+    let .Some(hi) = h2h_club_slot(h2h.club_ids, home) else { return }
+    let .Some(ai) = h2h_club_slot(h2h.club_ids, away) else { return }
+    if home_goals > away_goals {
+        h2h.points[hi * 20 + ai] += 3
+    } else if home_goals == away_goals {
+        h2h.points[hi * 20 + ai] += 1
+        h2h.points[ai * 20 + hi] += 1
+    } else {
+        h2h.points[ai * 20 + hi] += 3
+    }
+}
+
+/// Total head-to-head points earned by `club` against `opponent`.
+pub fn HeadToHeadTable.points_against(
+    h2h: HeadToHeadTable,
+    club: sim.domain.ClubId,
+    opponent: sim.domain.ClubId,
+) -> u8 {
+    let .Some(ci) = h2h_club_slot(h2h.club_ids, club) else { return 0 }
+    let .Some(oi) = h2h_club_slot(h2h.club_ids, opponent) else { return 0 }
+    h2h.points[ci * 20 + oi]
+}
+
+priv fn compare_rows(a: StandingRow, b: StandingRow, h2h: HeadToHeadTable) -> Ordering {
+    let pa = a.points()
+    let pb = b.points()
+    if pa != pb { return pb.cmp(pa) }
+
+    let gda = a.goal_difference()
+    let gdb = b.goal_difference()
+    if gda != gdb { return gdb.cmp(gda) }
+
+    if a.goals_for != b.goals_for { return b.goals_for.cmp(a.goals_for) }
+
+    let h2h_a = h2h.points_against(a.club_id, b.club_id)
+    let h2h_b = h2h.points_against(b.club_id, a.club_id)
+    if h2h_a != h2h_b { return h2h_b.cmp(h2h_a) }
+
+    a.club_id.raw.cmp(b.club_id.raw)
+}
+
+/// Ranks the 20 league table rows deterministically by:
+/// Points desc -> Goal Difference desc -> Goals For desc -> Head-to-Head points desc -> ClubId asc.
+pub fn rank_standings(rows: [StandingRow; 20], h2h: HeadToHeadTable) -> [StandingRow; 20] {
+    let sorted = rows
+    // Simple insertion sort over 20 rows (zero heap allocation, O(1) worst-case 190 comparisons).
+    for i in 1u64..20u64 {
+        let key = sorted[i]
+        loop (j: u64 = i) {
+            if j == 0 {
+                sorted[0] = key
+                break
+            }
+            if compare_rows(key, sorted[j - 1], h2h) == .Less {
+                sorted[j] = sorted[j - 1]
+                continue(j - 1)
+            } else {
+                sorted[j] = key
+                break
+            }
+        }
+    }
+    sorted
+}
+
+/// Typed errors when initializing or stepping a `SeasonState`.
+@derive(Copy, Eq, Show)
+pub enum SeasonError {
+    WrongClubCount { got: u64 }
+    DuplicateClubId { club_id: sim.domain.ClubId }
+    WrongPhase { expected: SeasonPhase, actual: SeasonPhase }
+    RivalPlanFailed { club_id: sim.domain.ClubId, cause: sim.tactics.MatchPlanParseError }
+    RivalDirectiveFailed { club_id: sim.domain.ClubId, cause: WeeklyParseError }
+}
+
+/// Summary of one completed matchweek round (10 fixtures).
+pub struct RoundReport {
+    pub round: u8
+    pub match_summaries: Vec<sim.match_engine.MatchSummary>
+    pub next_phase: SeasonPhase
+}
+
+/// Complete, pure 20-club European season state machine (`SummerWindow 1..=4` -> `MatchWeek 1..=19`
+/// -> `WinterWindow 1..=2` -> `MatchWeek 20..=38` -> `Completed`).
+pub struct SeasonState {
+    priv clubs: Vec<sim.domain.VerifiedClub>
+    priv archetypes: [sim.rivals.ClubArchetype; 20]
+    priv schedule: [Fixture; 380]
+    priv standings: [StandingRow; 20]
+    priv h2h: HeadToHeadTable
+    priv market: TransferMarketPool
+    priv phase: SeasonPhase
+    priv seed: sim.domain.SeasonSeed
+    priv trial_index: u32
+    priv last_results: [MatchResultOutcome; 20]
+    priv last_minutes: Vec<Vec<PlayerMinutes>>
+}
+
+/// Initializes a new 20-club season in `SummerWindow { week: 1 }` with a seeded Berger-table schedule.
+pub fn SeasonState.init(
+    move clubs: Vec<sim.domain.VerifiedClub>,
+    archetypes: [sim.rivals.ClubArchetype; 20],
+    move market: TransferMarketPool,
+    seed: sim.domain.SeasonSeed,
+    trial_index: u32,
+) -> SeasonState fails { SeasonError } {
+    if clubs.len() != LEAGUE_CLUB_COUNT {
+        fail SeasonError.WrongClubCount { got: clubs.len() }
+    }
+    let ids: [sim.domain.ClubId; 20] = [sim.domain.ClubId { raw: 0 }; 20]
+    let standings: [StandingRow; 20] = [StandingRow.zero(sim.domain.ClubId { raw: 0 }); 20]
+    let seen = Set.new<sim.domain.ClubId>()
+    let last_minutes = Vec.with_capacity<Vec<PlayerMinutes>>(20)
+
+    for i in 0u64..LEAGUE_CLUB_COUNT {
+        let cid = clubs[i].id()
+        if !seen.insert(cid) {
+            fail SeasonError.DuplicateClubId { club_id: cid }
+        }
+        ids[i] = cid
+        standings[i] = StandingRow.zero(cid)
+        last_minutes.push([])
+    }
+
+    let schedule = generate_double_round_robin(ids, seed)
+    SeasonState {
+        clubs: move clubs,
+        archetypes,
+        schedule,
+        standings,
+        h2h: HeadToHeadTable.zero(ids),
+        market: move market,
+        phase: .SummerWindow { week: 1 },
+        seed,
+        trial_index,
+        last_results: [.NoMatch; 20],
+        last_minutes: move last_minutes,
+    }
+}
+
+/// Current lifecycle phase of the season.
+pub fn SeasonState.phase(state: SeasonState) -> SeasonPhase {
+    state.phase
+}
+
+/// Read-only view of all 20 clubs.
+pub fn SeasonState.clubs_view(state: SeasonState) -> [sim.domain.VerifiedClub] {
+    state.clubs
+}
+
+/// Read-only view of the 380-fixture schedule.
+pub fn SeasonState.schedule_view(state: SeasonState) -> [Fixture] {
+    state.schedule
+}
+
+/// Ranked 20-club league table using official tie-breakers.
+pub fn SeasonState.ranked_table(state: SeasonState) -> [StandingRow; 20] {
+    rank_standings(state.standings, state.h2h)
+}
+
+/// Read-only view of the active transfer market pool.
+pub fn SeasonState.market_view(state: SeasonState) -> view TransferMarketPool {
+    state.market
+}
+
+priv fn club_slot_index(clubs: [sim.domain.VerifiedClub], id: sim.domain.ClubId) -> Option<u64> {
+    for i in 0..clubs.len() {
+        if clubs[i].id() == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn count_available_outfield(club: sim.domain.VerifiedClub) -> u64 {
+    let n: u64 = 0
+    for p in club.squad_view() {
+        if !p.is_goalkeeper && p.availability is .Available {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_available_gks(club: sim.domain.VerifiedClub) -> u64 {
+    let n: u64 = 0
+    for p in club.squad_view() {
+        if p.is_goalkeeper && p.availability is .Available {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn apply_post_match_to_club(
+    mut club: sim.domain.VerifiedClub,
+    match_players: [sim.tactics.MatchPlayerState],
+    injuries: [sim.domain.PlayerId],
+) -> Vec<PlayerMinutes> {
+    let minutes_out = Vec.with_capacity<PlayerMinutes>(match_players.len())
+    let injured_set = Set.new<sim.domain.PlayerId>()
+    for pid in injuries {
+        let _ = injured_set.insert(pid)
+    }
+
+    for mp in match_players {
+        minutes_out.push(PlayerMinutes {
+            player_id: mp.player.id,
+            minutes: mp.minutes_played,
+        })
+        let .Some(cur) = club.player(mp.player.id) else { continue }
+        let next_avail = cur.availability
+        let next_yellows = cur.yellow_cards_accumulated
+
+        let can_lose_player = if cur.is_goalkeeper {
+            count_available_gks(club) > 1
+        } else {
+            count_available_outfield(club) > 10
+        }
+
+        if injured_set.contains(cur.id) && can_lose_player {
+            next_avail = .Injured { weeks_remaining: 2 }
+        } else {
+            match mp.card {
+                .Red => {
+                    if can_lose_player {
+                        next_avail = .Suspended { matches_remaining: 1 }
+                    }
+                }
+                .Yellow => {
+                    next_yellows += 1
+                    if next_yellows >= 5 {
+                        next_yellows = 0
+                        if can_lose_player {
+                            next_avail = .Suspended { matches_remaining: 1 }
+                        }
+                    }
+                }
+                .Clean => {}
+            }
+        }
+
+        club.update_player_condition(
+            cur.id,
+            mp.stamina,
+            cur.morale,
+            next_avail,
+            next_yellows,
+        )
+    }
+    minutes_out
+}
+
+/// Advances one week of an open `SummerWindow` (`1..=4`) or `WinterWindow` (`1..=2`), collecting
+/// rival orders on the `TransferMarket` CRN stream and clearing all bids deterministically.
+pub fn step_transfer_week(
+    mut state: SeasonState,
+    managed_club: Option<sim.domain.ClubId>,
+    managed_orders: [VerifiedTransferOrder],
+) -> TransferWeekReport fails { SeasonError } {
+    let window_key: u64 = match state.phase {
+        .SummerWindow { week } => week.to_u64()
+        .WinterWindow { round } => 100 + round.to_u64()
+        other => fail SeasonError.WrongPhase {
+            expected: .SummerWindow { week: 1 },
+            actual: other,
+        }
+    }
+
+    let all_orders: Vec<VerifiedTransferOrder> = []
+    for o in managed_orders {
+        all_orders.push(o)
+    }
+
+    for i in 0u64..LEAGUE_CLUB_COUNT {
+        let cid = state.clubs[i].id()
+        if managed_club is .Some(mc) && mc == cid { continue }
+        let rival_rng = sim.rng.derive_stream(
+            state.seed,
+            state.trial_index,
+            .RivalDecision,
+            window_key * 32 + cid.raw.to_u64(),
+        )
+        let r_orders = sim.rivals.rival_transfer_orders(
+            state.phase,
+            state.clubs[i],
+            state.archetypes[i],
+            state.market,
+            mut rival_rng,
+        )
+        for o in r_orders {
+            all_orders.push(o)
+        }
+    }
+
+    let market_rng = sim.rng.derive_stream(state.seed, state.trial_index, .TransferMarket, window_key)
+    let report = resolve_transfer_week(mut state.clubs, mut state.market, all_orders, mut market_rng)
+
+    state.phase = match state.phase {
+        .SummerWindow { week } => if week < 4 {
+            .SummerWindow { week: week + 1 }
+        } else {
+            .MatchWeek { round: 1 }
+        }
+        .WinterWindow { round } => if round < 2 {
+            .WinterWindow { round: round + 1 }
+        } else {
+            .MatchWeek { round: 20 }
+        }
+        other => other
+    }
+
+    report
+}
+
+/// Advances one `MatchWeek` (`round 1..=38`): runs weekly training for all 20 clubs, simulates all
+/// 10 fixtures using keyed `Fixture` CRN streams, updates standings, head-to-head table, and
+/// player conditions, and transitions to the next `SeasonPhase`.
+pub fn step_match_week(
+    mut state: SeasonState,
+    managed_club: Option<sim.domain.ClubId>,
+    managed_directive: Option<VerifiedWeeklyDirective>,
+    managed_plan: Option<sim.tactics.VerifiedMatchPlan>,
+) -> RoundReport fails { SeasonError } {
+    let round: u8 = match state.phase {
+        .MatchWeek { round } => round
+        other => fail SeasonError.WrongPhase {
+            expected: .MatchWeek { round: 1 },
+            actual: other,
+        }
+    }
+
+    let load: sim.rivals.ScheduleLoad = if round % 5 == 0 { .Congested } else { .Normal }
+
+    // Step 1: Weekly training, injury recovery, and morale for all 20 clubs.
+    for i in 0u64..LEAGUE_CLUB_COUNT {
+        let cid = state.clubs[i].id()
+        let train_rng = sim.rng.derive_stream(
+            state.seed,
+            state.trial_index,
+            .TrainingInjury,
+            round.to_u64() * 32 + cid.raw.to_u64(),
+        )
+        let is_managed = managed_club is .Some(mc) && mc == cid
+        if is_managed && managed_directive is .Some(dir) {
+            let _ = apply_weekly_training(
+                mut state.clubs[i],
+                dir,
+                state.last_results[i],
+                state.last_minutes[i],
+                mut train_rng,
+            )
+        } else {
+            let r_dir = sim.rivals.rival_weekly_directive(state.clubs[i], state.archetypes[i], load) catch {
+                e => fail SeasonError.RivalDirectiveFailed { club_id: cid, cause: e }
+            }
+            let _ = apply_weekly_training(
+                mut state.clubs[i],
+                r_dir,
+                state.last_results[i],
+                state.last_minutes[i],
+                mut train_rng,
+            )
+        }
+    }
+
+    // Step 2: Simulate all 10 fixtures for this round.
+    let base_idx = (round.to_u64() - 1) * FIXTURES_PER_ROUND
+    let summaries = Vec.with_capacity<sim.match_engine.MatchSummary>(FIXTURES_PER_ROUND)
+    let neutral_profile = sim.tactics.TacticalProfile {
+        press: .MidBlock,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+
+    for m in 0u64..FIXTURES_PER_ROUND {
+        let fx = state.schedule[base_idx + m]
+        let .Some(h_idx) = club_slot_index(state.clubs, fx.home) else { continue }
+        let .Some(a_idx) = club_slot_index(state.clubs, fx.away) else { continue }
+
+        let away_prior = sim.rivals.archetype_profile(state.archetypes[a_idx], neutral_profile)
+        let home_prior = sim.rivals.archetype_profile(state.archetypes[h_idx], neutral_profile)
+
+        let home_is_managed = managed_club is .Some(mc) && mc == fx.home
+        let away_is_managed = managed_club is .Some(mc) && mc == fx.away
+
+        let h_plan = if home_is_managed && managed_plan is .Some(p) {
+            p.clone()
+        } else {
+            sim.rivals.rival_match_plan(state.clubs[h_idx], state.archetypes[h_idx], away_prior) catch {
+                e => fail SeasonError.RivalPlanFailed { club_id: fx.home, cause: e }
+            }
+        }
+        let a_plan = if away_is_managed && managed_plan is .Some(p) {
+            p.clone()
+        } else {
+            sim.rivals.rival_match_plan(state.clubs[a_idx], state.archetypes[a_idx], home_prior) catch {
+                e => fail SeasonError.RivalPlanFailed { club_id: fx.away, cause: e }
+            }
+        }
+
+        let rng = sim.match_engine.derive_fixture_rng(state.seed, state.trial_index, fx.id)
+        let report = sim.match_engine.simulate_fixture(
+            fx.id,
+            state.clubs[h_idx].squad_view(),
+            h_plan,
+            state.clubs[h_idx].tactical_cohesion(),
+            state.clubs[a_idx].squad_view(),
+            a_plan,
+            state.clubs[a_idx].tactical_cohesion(),
+            mut rng,
+        )
+        let s = report.summary
+        summaries.push(s)
+
+        state.standings[h_idx] = state.standings[h_idx].record_result(s.home_goals, s.away_goals)
+        state.standings[a_idx] = state.standings[a_idx].record_result(s.away_goals, s.home_goals)
+        state.h2h.record_match(fx.home, fx.away, s.home_goals, s.away_goals)
+
+        state.last_results[h_idx] = if s.home_goals > s.away_goals {
+            .Win
+        } else if s.home_goals == s.away_goals {
+            .Draw
+        } else {
+            .Loss
+        }
+        state.last_results[a_idx] = if s.away_goals > s.home_goals {
+            .Win
+        } else if s.away_goals == s.home_goals {
+            .Draw
+        } else {
+            .Loss
+        }
+
+        state.last_minutes[h_idx] = apply_post_match_to_club(
+            mut state.clubs[h_idx],
+            report.home_players,
+            report.home_injuries,
+        )
+        state.last_minutes[a_idx] = apply_post_match_to_club(
+            mut state.clubs[a_idx],
+            report.away_players,
+            report.away_injuries,
+        )
+    }
+
+    let next_phase: SeasonPhase = if round < 19 {
+        .MatchWeek { round: round + 1 }
+    } else if round == 19 {
+        .WinterWindow { round: 1 }
+    } else if round < 38 {
+        .MatchWeek { round: round + 1 }
+    } else {
+        .Completed
+    }
+    state.phase = next_phase
+
+    RoundReport {
+        round,
+        match_summaries: move summaries,
+        next_phase,
+    }
+}
+
+/// Runs a complete season from its current phase through `Completed` with all 20 clubs using
+/// their deterministic archetype policies.
+pub fn run_rivals_season(mut state: SeasonState) fails { SeasonError } {
+    loop (steps: u64 = 0) {
+        if steps >= 64 { break }
+        match state.phase {
+            .SummerWindow { .. } | .WinterWindow { .. } => {
+                let empty: [VerifiedTransferOrder; 0] = []
+                let _ = step_transfer_week(mut state, .None, empty)?
+                continue(steps + 1)
+            }
+            .MatchWeek { .. } => {
+                let _ = step_match_week(mut state, .None, .None, .None)?
+                continue(steps + 1)
+            }
+            .Completed => break
+        }
+    }
+}
