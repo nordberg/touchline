@@ -1,0 +1,160 @@
+namespace sim.season
+
+priv fn training_club(stamina: sim.domain.Percentage, morale: sim.domain.Percentage) -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad: Vec<sim.domain.Player> = []
+    let contracts: Vec<sim.domain.Contract> = []
+    for i in 0u32..20u32 {
+        let id = sim.domain.PlayerId { raw: i + 1 }
+        let is_gk = i < 2
+        squad.push(sim.domain.Player {
+            id,
+            is_goalkeeper: is_gk,
+            age: 25,
+            defending: 75,
+            passing: 75,
+            finishing: 75,
+            pressing: 75,
+            pace: 75,
+            goalkeeping: if is_gk { 80 } else { 20 },
+            composure: 74,
+            aerial: 72,
+            tactical_iq: 76,
+            stamina,
+            morale,
+            availability: .Available,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
+        })
+        let role: sim.domain.SquadRole = if i == 2 { .StarPlayer } else { .FirstTeam }
+        contracts.push(sim.domain.Contract {
+            player_id: id,
+            weekly_wage: sim.domain.MoneyEur { raw: 25_000 },
+            years_remaining: 3,
+            role,
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: 1 },
+        name: "Training FC",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 20_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 60,
+    })?
+}
+
+test "parse_weekly_directive rejects unknown and duplicate rested players" {
+    let club = training_club(80, 75)?
+    let unknown = try parse_weekly_directive(
+        club,
+        RawWeeklyDirective {
+            focus: .ActiveRecovery,
+            intensity: .Low,
+            rested_players: [sim.domain.PlayerId { raw: 999 }],
+        },
+    )
+    assert unknown is .Err(WeeklyParseError.UnknownPlayer { player_id: sim.domain.PlayerId { raw: 999 } })
+
+    let dup = try parse_weekly_directive(
+        club,
+        RawWeeklyDirective {
+            focus: .ActiveRecovery,
+            intensity: .Low,
+            rested_players: [sim.domain.PlayerId { raw: 3 }, sim.domain.PlayerId { raw: 3 }],
+        },
+    )
+    assert dup is .Err(WeeklyParseError.DuplicateRestedPlayer { player_id: sim.domain.PlayerId { raw: 3 } })
+}
+
+test "ActiveRecovery strictly recovers more stamina than High intensity PhysicalConditioning" {
+    let club_rec = training_club(50, 75)?
+    let club_high = training_club(50, 75)?
+
+    let dir_rec = parse_weekly_directive(
+        club_rec,
+        RawWeeklyDirective { focus: .ActiveRecovery, intensity: .Low, rested_players: [] },
+    )?
+    let dir_high = parse_weekly_directive(
+        club_high,
+        RawWeeklyDirective { focus: .PhysicalConditioning, intensity: .High, rested_players: [] },
+    )?
+
+    let empty_mins: [PlayerMinutes; 0] = []
+    let rng_a = std.rand.seeded(42)
+    let rng_b = std.rand.seeded(42)
+    let _ = apply_weekly_training(mut club_rec, dir_rec, .Draw, empty_mins, mut rng_a)
+    let _ = apply_weekly_training(mut club_high, dir_high, .Draw, empty_mins, mut rng_b)
+
+    let s_rec: u8 = club_rec.squad_view()[2].stamina
+    let s_high: u8 = club_high.squad_view()[2].stamina
+    assert s_rec > s_high
+}
+
+test "benched StarPlayer loses morale while injured player recovers on countdown" {
+    let club = training_club(80, 70)?
+    // Mark player 4 injured for 1 week.
+    club.update_player_condition(sim.domain.PlayerId { raw: 4 }, 60, 70, .Injured { weeks_remaining: 1 }, 0)
+
+    let dir = parse_weekly_directive(
+        club,
+        RawWeeklyDirective { focus: .TacticalCohesion, intensity: .Standard, rested_players: [] },
+    )?
+    // Player 3 is StarPlayer and plays 0 minutes in a Draw -> morale drops by 5.
+    let mins: [PlayerMinutes; 1] = [PlayerMinutes { player_id: sim.domain.PlayerId { raw: 5 }, minutes: 90 }]
+    let rng = std.rand.seeded(99)
+    let report = apply_weekly_training(mut club, dir, .Draw, mins, mut rng)
+
+    assert report.recovered_players == 1
+    let .Some(star) = club.player(sim.domain.PlayerId { raw: 3 }) else { assert false; return }
+    let star_morale: u8 = star.morale
+    assert star_morale < 70
+
+    let .Some(healed) = club.player(sim.domain.PlayerId { raw: 4 }) else { assert false; return }
+    assert healed.availability == .Available
+}
+
+test "randomized weekly directives keep stamina, morale, and cohesion strictly within 0..=100" (seed: u64, mut tape: std.Tape) {
+    let init_stam = sim.domain.Percentage(tape.uint_span(0, 100).to_u8())
+    let init_mor = sim.domain.Percentage(tape.uint_span(0, 100).to_u8())
+    let club = training_club(init_stam, init_mor)?
+    let rng = std.rand.seeded(seed ^ tape.pick_any())
+
+    let weeks = tape.uint_span(1, 10)
+    for _ in 0..weeks {
+        let focus: TrainingFocus = match tape.pick(5) {
+            0 => .TacticalCohesion
+            1 => .PhysicalConditioning
+            2 => .AttackingPatterns
+            3 => .DefensiveShape
+            _ => .ActiveRecovery
+        }
+        let intensity: TrainingIntensity = match tape.pick(3) {
+            0 => .Low
+            1 => .Standard
+            _ => .High
+        }
+        let result: MatchResultOutcome = match tape.pick(4) {
+            0 => .Win
+            1 => .Draw
+            2 => .Loss
+            _ => .NoMatch
+        }
+        let dir = parse_weekly_directive(
+            club,
+            RawWeeklyDirective { focus, intensity, rested_players: [] },
+        )?
+        let empty_mins: [PlayerMinutes; 0] = []
+        let rep = apply_weekly_training(mut club, dir, result, empty_mins, mut rng)
+
+        let coh: u8 = rep.cohesion_after
+        assert coh <= 100
+        for p in club.squad_view() {
+            let s: u8 = p.stamina
+            let m: u8 = p.morale
+            assert s <= 100
+            assert m <= 100
+        }
+    }
+}

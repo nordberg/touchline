@@ -89,6 +89,35 @@ pub fn VerifiedClub.player(club: VerifiedClub, player_id: PlayerId) -> Option<Pl
     .None
 }
 
+/// Updates squad-wide tactical cohesion while preserving all club registration invariants.
+pub fn VerifiedClub.set_tactical_cohesion(mut club: VerifiedClub, cohesion: Percentage) {
+    club.tactical_cohesion = cohesion
+}
+
+/// Updates a registered player's dynamic match/training condition (stamina, morale, availability,
+/// and accumulated yellow cards) without altering squad identity, goalkeeper cover, or contracts.
+pub fn VerifiedClub.update_player_condition(
+    mut club: VerifiedClub,
+    player_id: PlayerId,
+    stamina: Percentage,
+    morale: Percentage,
+    availability: Availability,
+    yellow_cards_accumulated: u8,
+) {
+    for i in 0..club.squad.len() {
+        if club.squad[i].id == player_id {
+            club.squad[i] = Player {
+                stamina,
+                morale,
+                availability,
+                yellow_cards_accumulated,
+                ..club.squad[i]
+            }
+            return
+        }
+    }
+}
+
 priv fn count_goalkeepers(squad: [Player]) -> u64 {
     let count: u64 = 0
     for p in squad {

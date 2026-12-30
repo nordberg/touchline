@@ -1,0 +1,287 @@
+namespace sim.season
+
+/// Weekly training microcycle focus.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TrainingFocus {
+    TacticalCohesion
+    PhysicalConditioning
+    AttackingPatterns
+    DefensiveShape
+    ActiveRecovery
+}
+
+/// Weekly training physical workload tier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TrainingIntensity {
+    Low
+    Standard
+    High
+}
+
+/// Outcome of the club's most recent competitive match (replaces boolean win/loss flags).
+@derive(Copy, Eq, Show)
+pub enum MatchResultOutcome {
+    Win
+    Draw
+    Loss
+    NoMatch
+}
+
+/// Minutes logged by one player in the previous round, used for squad-role morale expectations.
+@derive(Copy, Eq, Show)
+pub struct PlayerMinutes {
+    pub player_id: sim.domain.PlayerId
+    pub minutes: u8
+}
+
+/// Untrusted weekly training submission crossing from an agent or TUI boundary.
+pub struct RawWeeklyDirective {
+    pub focus: TrainingFocus
+    pub intensity: TrainingIntensity
+    pub rested_players: Vec<sim.domain.PlayerId>
+}
+
+/// Typed errors when parsing a weekly directive against a `VerifiedClub`.
+@derive(Copy, Eq, Show)
+pub enum WeeklyParseError {
+    UnknownPlayer { player_id: sim.domain.PlayerId }
+    DuplicateRestedPlayer { player_id: sim.domain.PlayerId }
+}
+
+/// Proof-carrying weekly training directive sealed to `sim.season`.
+pub struct VerifiedWeeklyDirective {
+    priv focus: TrainingFocus
+    priv intensity: TrainingIntensity
+    priv rested_players: Vec<sim.domain.PlayerId>
+}
+
+/// Selected weekly training focus.
+pub fn VerifiedWeeklyDirective.focus(d: VerifiedWeeklyDirective) -> TrainingFocus {
+    d.focus
+}
+
+/// Selected weekly training intensity.
+pub fn VerifiedWeeklyDirective.intensity(d: VerifiedWeeklyDirective) -> TrainingIntensity {
+    d.intensity
+}
+
+/// Read-only view of players granted individual rest overrides.
+pub fn VerifiedWeeklyDirective.rested_slice(d: VerifiedWeeklyDirective) -> [sim.domain.PlayerId] {
+    d.rested_players
+}
+
+/// Parses an untrusted `RawWeeklyDirective` against `club`, guaranteeing every rested player is a
+/// unique registered member of `club`'s squad.
+pub fn parse_weekly_directive(
+    club: sim.domain.VerifiedClub,
+    move raw: RawWeeklyDirective,
+) -> VerifiedWeeklyDirective fails { WeeklyParseError } {
+    let seen = Set.new<sim.domain.PlayerId>()
+    for pid in raw.rested_players {
+        if !seen.insert(pid) {
+            fail WeeklyParseError.DuplicateRestedPlayer { player_id: pid }
+        }
+        if club.player(pid).is_none() {
+            fail WeeklyParseError.UnknownPlayer { player_id: pid }
+        }
+    }
+    VerifiedWeeklyDirective {
+        focus: raw.focus,
+        intensity: raw.intensity,
+        rested_players: move raw.rested_players,
+    }
+}
+
+/// Summary of physical and medical events from one weekly training microcycle.
+@derive(Copy, Eq, Show)
+pub struct WeeklyTrainingReport {
+    pub new_injuries: u8
+    pub recovered_players: u8
+    pub cohesion_after: sim.domain.Percentage
+}
+
+priv fn clamp_pct(val: i32) -> sim.domain.Percentage {
+    if val < 0 {
+        0
+    } else if val > 100 {
+        100
+    } else {
+        sim.domain.Percentage(val.to_u8())
+    }
+}
+
+priv fn is_rested(rested: [sim.domain.PlayerId], id: sim.domain.PlayerId) -> bool {
+    for r in rested {
+        if r == id { return true }
+    }
+    false
+}
+
+priv fn minutes_for(records: [PlayerMinutes], id: sim.domain.PlayerId) -> u8 {
+    for rec in records {
+        if rec.player_id == id { return rec.minutes }
+    }
+    0
+}
+
+priv fn cohesion_delta(focus: TrainingFocus, intensity: TrainingIntensity) -> i32 {
+    let base: i32 = match focus {
+        .TacticalCohesion => 3
+        .AttackingPatterns | .DefensiveShape => 1
+        .PhysicalConditioning | .ActiveRecovery => 0
+    }
+    let bonus: i32 = match intensity {
+        .Low => 0
+        .Standard => 1
+        .High => 2
+    }
+    if focus == .ActiveRecovery { 0 } else { base + bonus }
+}
+
+priv fn stamina_net_delta(focus: TrainingFocus, intensity: TrainingIntensity, rested: bool) -> i32 {
+    let recovery: i32 = 28 + (if rested { 12 } else { 0 }) + (if focus == .ActiveRecovery { 10 } else { 0 })
+    let load: i32 = match intensity {
+        .Low => 4
+        .Standard => 10
+        .High => 18
+    }
+    let focus_load: i32 = match focus {
+        .PhysicalConditioning => 3
+        .ActiveRecovery => 0
+        .TacticalCohesion | .AttackingPatterns | .DefensiveShape => 1
+    }
+    recovery - load - focus_load
+}
+
+priv fn training_injury_bp(
+    focus: TrainingFocus,
+    intensity: TrainingIntensity,
+    pre_stamina: u8,
+    rested: bool,
+) -> u64 {
+    if rested || focus == .ActiveRecovery {
+        return 20
+    }
+    let base: u64 = match intensity {
+        .Low => 40
+        .Standard => 90
+        .High => 210
+    }
+    if intensity == .High && pre_stamina < 55 {
+        // Soft-tissue hazard spikes ~3.2x when pushing fatigued players at high intensity.
+        (base * 32) / 10
+    } else if pre_stamina < 45 {
+        (base * 18) / 10
+    } else {
+        base
+    }
+}
+
+priv fn morale_result_delta(result: MatchResultOutcome) -> i32 {
+    match result {
+        .Win => 4
+        .Draw => 0
+        .Loss => -4
+        .NoMatch => 0
+    }
+}
+
+priv fn morale_role_delta(role: sim.domain.SquadRole, minutes: u8) -> i32 {
+    match role {
+        .StarPlayer => if minutes >= 60 { 2 } else if minutes == 0 { -5 } else { -1 }
+        .FirstTeam => if minutes >= 45 { 1 } else if minutes == 0 { -3 } else { 0 }
+        .SquadRotation => if minutes >= 20 { 1 } else if minutes == 0 { -1 } else { 0 }
+        .YouthProspect => if minutes > 0 { 3 } else { 0 }
+    }
+}
+
+/// Applies one weekly training microcycle to `club`:
+/// - Updates `tactical_cohesion`,
+/// - Advances injury & suspension countdowns,
+/// - Applies stamina recovery vs training load and soft-tissue injury hazard rolls,
+/// - Updates player morale from match outcome and `SquadRole` playing-time expectations.
+pub fn apply_weekly_training(
+    mut club: sim.domain.VerifiedClub,
+    directive: VerifiedWeeklyDirective,
+    last_result: MatchResultOutcome,
+    minutes_played_last_round: [PlayerMinutes],
+    mut rng: std.rand.Rng,
+) -> WeeklyTrainingReport {
+    let coh_raw: u8 = club.tactical_cohesion()
+    let next_cohesion = clamp_pct(coh_raw.to_i32() + cohesion_delta(directive.focus, directive.intensity))
+    club.set_tactical_cohesion(next_cohesion)
+
+    let snapshot = Vec.with_capacity<sim.domain.Player>(club.squad_size())
+    for p in club.squad_view() {
+        snapshot.push(p)
+    }
+
+    let new_injuries: u8 = 0
+    let recovered_players: u8 = 0
+    let res_morale = morale_result_delta(last_result)
+
+    for p in snapshot {
+        let stam_raw: u8 = p.stamina
+        let mor_raw: u8 = p.morale
+        let rested = is_rested(directive.rested_players, p.id)
+        let mins = minutes_for(minutes_played_last_round, p.id)
+
+        let next_stam = p.stamina
+        let next_avail = p.availability
+        let role_morale: i32 = 0
+
+        match p.availability {
+            .Injured { weeks_remaining } => {
+                next_stam = clamp_pct(stam_raw.to_i32() + 18)
+                if weeks_remaining <= 1 {
+                    next_avail = .Available
+                    recovered_players += 1
+                } else {
+                    next_avail = .Injured { weeks_remaining: weeks_remaining - 1 }
+                }
+            }
+            .Suspended { matches_remaining } => {
+                next_stam = clamp_pct(stam_raw.to_i32() + stamina_net_delta(directive.focus, directive.intensity, rested))
+                if last_result != .NoMatch {
+                    if matches_remaining <= 1 {
+                        next_avail = .Available
+                    } else {
+                        next_avail = .Suspended { matches_remaining: matches_remaining - 1 }
+                    }
+                }
+            }
+            .Available => {
+                let delta = stamina_net_delta(directive.focus, directive.intensity, rested)
+                next_stam = clamp_pct(stam_raw.to_i32() + delta)
+
+                let hazard_bp = training_injury_bp(directive.focus, directive.intensity, stam_raw, rested)
+                if rng.below(10_000) < hazard_bp {
+                    let weeks = (1 + rng.below(4)).to_u8()
+                    next_avail = .Injured { weeks_remaining: weeks }
+                    new_injuries += 1
+                }
+
+                if last_result != .NoMatch {
+                    if club.ledger_view().contract_for(p.id) is .Some(c) {
+                        role_morale = morale_role_delta(c.role, mins)
+                    }
+                }
+            }
+        }
+
+        let next_morale = clamp_pct(mor_raw.to_i32() + res_morale + role_morale)
+        club.update_player_condition(
+            p.id,
+            next_stam,
+            next_morale,
+            next_avail,
+            p.yellow_cards_accumulated,
+        )
+    }
+
+    WeeklyTrainingReport {
+        new_injuries,
+        recovered_players,
+        cohesion_after: next_cohesion,
+    }
+}
