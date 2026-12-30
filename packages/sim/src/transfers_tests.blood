@@ -1,0 +1,196 @@
+namespace sim.season
+
+priv fn transfer_player(raw_id: u32, is_gk: bool) -> sim.domain.Player {
+    sim.domain.Player {
+        id: sim.domain.PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        age: 24,
+        defending: 74,
+        passing: 74,
+        finishing: 74,
+        pressing: 74,
+        pace: 74,
+        goalkeeping: if is_gk { 80 } else { 18 },
+        composure: 72,
+        aerial: 72,
+        tactical_iq: 74,
+        stamina: 92,
+        morale: 78,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Right,
+    }
+}
+
+priv fn make_transfer_club(
+    club_raw: u16,
+    first_player_raw: u32,
+    size: u32,
+    budget: i64,
+) -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad: Vec<sim.domain.Player> = []
+    let contracts: Vec<sim.domain.Contract> = []
+    for i in 0u32..size {
+        let pid = first_player_raw + i
+        let is_gk = i < 2
+        squad.push(transfer_player(pid, is_gk))
+        contracts.push(sim.domain.Contract {
+            player_id: sim.domain.PlayerId { raw: pid },
+            weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+            years_remaining: 3,
+            role: .FirstTeam,
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: club_raw },
+        name: "Club $club_raw",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: budget },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_200_000 },
+        contracts: move contracts,
+        tactical_cohesion: 65,
+    })?
+}
+
+test "parse_transfer_orders rejects orders outside SummerWindow and WinterWindow" {
+    let club = make_transfer_club(1, 100, 20, 30_000_000)?
+    let orders: [RawTransferOrder; 1] = [
+        .ListForSale {
+            player_id: sim.domain.PlayerId { raw: 105 },
+            asking_price: sim.domain.MoneyEur { raw: 5_000_000 },
+        },
+    ]
+
+    let during_match = try parse_transfer_orders(.MatchWeek { round: 5 }, club, orders)
+    assert during_match is .Err(TransferParseError.WindowClosed)
+
+    let completed = try parse_transfer_orders(.Completed, club, orders)
+    assert completed is .Err(TransferParseError.WindowClosed)
+
+    let summer = parse_transfer_orders(.SummerWindow { week: 1 }, club, orders)?
+    assert summer.len() == 1
+    let winter = parse_transfer_orders(.WinterWindow { round: 19 }, club, orders)?
+    assert winter.len() == 1
+}
+
+test "resolve_transfer_week clears highest bid atomically with exact currency and player conservation" (seed: u64, mut tape: std.Tape) {
+    let clubs: Vec<sim.domain.VerifiedClub> = [
+        make_transfer_club(1, 100, 20, 40_000_000)?,
+        make_transfer_club(2, 200, 21, 35_000_000)?,
+        make_transfer_club(3, 300, 22, 30_000_000)?,
+    ]
+
+    let external_listings: Vec<MarketListing> = [
+        MarketListing {
+            player: transfer_player(900, false),
+            origin: .ExternalMarket,
+            asking_price: sim.domain.MoneyEur { raw: 4_000_000 },
+            min_weekly_wage: sim.domain.MoneyEur { raw: 15_000 },
+        },
+        MarketListing {
+            player: transfer_player(901, false),
+            origin: .ExternalMarket,
+            asking_price: sim.domain.MoneyEur { raw: 6_000_000 },
+            min_weekly_wage: sim.domain.MoneyEur { raw: 15_000 },
+        },
+    ]
+    let pool = TransferMarketPool.new(move external_listings)
+    let rng = std.rand.seeded(seed ^ tape.pick_any())
+
+    let initial_league_cash: i64 = 0
+    for c in clubs {
+        initial_league_cash += c.ledger_view().transfer_budget().raw
+    }
+
+    let total_external_spend: i64 = 0
+    let weeks = tape.uint_span(1, 4)
+
+    for _ in 0..weeks {
+        let all_orders: Vec<VerifiedTransferOrder> = []
+
+        // Club 2 lists a non-GK outfielder if above minimum squad size.
+        if clubs[1].squad_size() > sim.domain.MIN_SQUAD_SIZE {
+            let target_out = clubs[1].squad_view()[clubs[1].squad_size() - 1].id
+            let list_raw: [RawTransferOrder; 1] = [
+                .ListForSale {
+                    player_id: target_out,
+                    asking_price: sim.domain.MoneyEur { raw: 5_000_000 },
+                },
+            ]
+            let parsed_list = parse_transfer_orders(.SummerWindow { week: 1 }, clubs[1], list_raw)?
+            for o in parsed_list { all_orders.push(o) }
+
+            // Club 1 and Club 3 both submit competing bids for `target_out`.
+            let bid1_fee = (4_000_000 + tape.pick(6) * 1_000_000).to_i64()
+            let bid3_fee = (4_000_000 + tape.pick(6) * 1_000_000).to_i64()
+            if clubs[0].squad_size() < sim.domain.MAX_SQUAD_SIZE && bid1_fee <= clubs[0].ledger_view().transfer_budget().raw {
+                let raw1: [RawTransferOrder; 1] = [
+                    .BidForPlayer {
+                        player_id: target_out,
+                        fee: sim.domain.MoneyEur { raw: bid1_fee },
+                        offered_weekly_wage: sim.domain.MoneyEur { raw: 25_000 },
+                        years: 3,
+                        role: .FirstTeam,
+                    },
+                ]
+                if (try parse_transfer_orders(.SummerWindow { week: 1 }, clubs[0], raw1)) is .Ok(v1) {
+                    for o in v1 { all_orders.push(o) }
+                }
+            }
+            if clubs[2].squad_size() < sim.domain.MAX_SQUAD_SIZE && bid3_fee <= clubs[2].ledger_view().transfer_budget().raw {
+                let raw3: [RawTransferOrder; 1] = [
+                    .BidForPlayer {
+                        player_id: target_out,
+                        fee: sim.domain.MoneyEur { raw: bid3_fee },
+                        offered_weekly_wage: sim.domain.MoneyEur { raw: 25_000 },
+                        years: 3,
+                        role: .FirstTeam,
+                    },
+                ]
+                if (try parse_transfer_orders(.SummerWindow { week: 1 }, clubs[2], raw3)) is .Ok(v3) {
+                    for o in v3 { all_orders.push(o) }
+                }
+            }
+        }
+
+        // Club 1 also bids for an external free agent if still listed.
+        if pool.find_listing(sim.domain.PlayerId { raw: 900 }).is_some()
+            && clubs[0].squad_size() < sim.domain.MAX_SQUAD_SIZE
+            && clubs[0].ledger_view().transfer_budget().raw >= 5_000_000
+        {
+            let ext_raw: [RawTransferOrder; 1] = [
+                .BidForPlayer {
+                    player_id: sim.domain.PlayerId { raw: 900 },
+                    fee: sim.domain.MoneyEur { raw: 5_000_000 },
+                    offered_weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+                    years: 3,
+                    role: .SquadRotation,
+                },
+            ]
+            if (try parse_transfer_orders(.SummerWindow { week: 1 }, clubs[0], ext_raw)) is .Ok(ve) {
+                for o in ve { all_orders.push(o) }
+            }
+        }
+
+        let report = resolve_transfer_week(mut clubs, mut pool, all_orders, mut rng)
+        total_external_spend += report.external_spend_eur.raw
+
+        // Conservation of currency: inter-club transfers sum to 0, so league cash drops ONLY by external spend.
+        let cur_league_cash: i64 = 0
+        let seen_players = Set.new<sim.domain.PlayerId>()
+        for c in clubs {
+            cur_league_cash += c.ledger_view().transfer_budget().raw
+            assert c.squad_size() >= sim.domain.MIN_SQUAD_SIZE
+            assert c.squad_size() <= sim.domain.MAX_SQUAD_SIZE
+            assert c.goalkeeper_count() >= sim.domain.MIN_SQUAD_GOALKEEPERS
+            assert c.ledger_view().contracts_view().len() == c.squad_size()
+            assert c.ledger_view().current_weekly_wages().raw <= c.ledger_view().weekly_wage_cap().raw
+            for p in c.squad_view() {
+                // Conservation of players: no player ever cloned into two clubs simultaneously.
+                assert seen_players.insert(p.id)
+            }
+        }
+        assert cur_league_cash + total_external_spend == initial_league_cash
+    }
+}

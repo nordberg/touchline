@@ -218,3 +218,23 @@ pub fn release_contract(mut ledger: FinancialLedger, player_id: PlayerId) -> Con
     }
     fail FinanceError.NoSuchContract { player_id }
 }
+
+/// Replaces an existing contract with `updated`, enforcing wage range and weekly wage cap.
+pub fn renew_contract(mut ledger: FinancialLedger, updated: Contract) fails { FinanceError } {
+    ensure_amount_in_range(updated.weekly_wage)?
+    for i in 0..ledger.contracts.len() {
+        if ledger.contracts[i].player_id == updated.player_id {
+            let cur_wages = sum_wages(ledger.contracts).raw
+            let without_old = cur_wages - ledger.contracts[i].weekly_wage.raw
+            if updated.weekly_wage.raw > ledger.weekly_wage_cap.raw - without_old {
+                fail FinanceError.WageCapExceeded {
+                    projected: MoneyEur { raw: without_old + updated.weekly_wage.raw },
+                    cap: ledger.weekly_wage_cap,
+                }
+            }
+            ledger.contracts[i] = updated
+            return
+        }
+    }
+    fail FinanceError.NoSuchContract { player_id: updated.player_id }
+}

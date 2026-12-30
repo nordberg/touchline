@@ -176,3 +176,165 @@ pub fn parse_club(move raw: RawClubDraft) -> VerifiedClub fails { ClubParseError
         tactical_cohesion: raw.tactical_cohesion,
     }
 }
+
+/// Typed errors when executing an atomic squad/ledger transfer operation on a `VerifiedClub`.
+@derive(Copy, Eq, Show)
+pub enum ClubTransferError {
+    SquadFull { size: u64 }
+    SquadAtMinimum { size: u64 }
+    GoalkeeperCoverRequired { count: u64 }
+    PlayerNotInClub { player_id: PlayerId }
+    PlayerAlreadyInClub { player_id: PlayerId }
+    ContractMismatch { player_id: PlayerId }
+    Finance { cause: FinanceError }
+}
+
+priv fn find_club_player_idx(squad: [Player], player_id: PlayerId) -> Option<u64> {
+    for i in 0..squad.len() {
+        if squad[i].id == player_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Atomically transfers `player_id` from `seller` to `buyer` for `fee` under `new_contract`.
+/// Preserves 18..=25 squad size, >= 2 goalkeepers, unique players, 1:1 contracts, and exact
+/// currency conservation (`buyer_delta + seller_delta == 0`) via the linear `TransferFunds` token.
+pub fn transfer_player_between_clubs(
+    mut buyer: VerifiedClub,
+    mut seller: VerifiedClub,
+    player_id: PlayerId,
+    fee: MoneyEur,
+    new_contract: Contract,
+) fails { ClubTransferError } {
+    if new_contract.player_id != player_id {
+        fail ClubTransferError.ContractMismatch { player_id }
+    }
+    if buyer.squad.len() >= MAX_SQUAD_SIZE {
+        fail ClubTransferError.SquadFull { size: buyer.squad.len() }
+    }
+    if seller.squad.len() <= MIN_SQUAD_SIZE {
+        fail ClubTransferError.SquadAtMinimum { size: seller.squad.len() }
+    }
+    if buyer.player(player_id).is_some() {
+        fail ClubTransferError.PlayerAlreadyInClub { player_id }
+    }
+    let .Some(seller_idx) = find_club_player_idx(seller.squad, player_id) else {
+        fail ClubTransferError.PlayerNotInClub { player_id }
+    }
+    let moving_player = seller.squad[seller_idx]
+    if moving_player.is_goalkeeper && seller.goalkeeper_count() <= MIN_SQUAD_GOALKEEPERS {
+        fail ClubTransferError.GoalkeeperCoverRequired { count: seller.goalkeeper_count() }
+    }
+
+    let funds = reserve_transfer_funds(mut buyer.ledger, fee, new_contract) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+    // Every seller precondition was already verified; deposit funds first so linear token is consumed cleanly.
+    deposit_transfer_funds(mut seller.ledger, move funds)
+    let _ = release_contract(mut seller.ledger, player_id) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+    let _ = seller.squad.try_remove(seller_idx)
+    buyer.squad.push(moving_player)
+}
+
+/// Checks whether `club` can legally part with `player_id` without violating `18..=25` squad size
+/// or `>= 2` goalkeeper cover.
+pub fn VerifiedClub.can_sell_player(club: VerifiedClub, player_id: PlayerId) -> bool {
+    if club.squad.len() <= MIN_SQUAD_SIZE { return false }
+    let .Some(p) = club.player(player_id) else { return false }
+    if p.is_goalkeeper && club.goalkeeper_count() <= MIN_SQUAD_GOALKEEPERS { return false }
+    true
+}
+
+/// Phase 1 of an inter-club transfer when buyer and seller reside in the same slice/Vec:
+/// debits `fee` and registers `player` + `new_contract` on `buyer`, returning the linear
+/// `TransferFunds` token that must be deposited into the seller via `credit_outgoing_sale`.
+pub fn debit_incoming_transfer(
+    mut buyer: VerifiedClub,
+    player: Player,
+    fee: MoneyEur,
+    new_contract: Contract,
+) -> TransferFunds fails { ClubTransferError } {
+    if new_contract.player_id != player.id {
+        fail ClubTransferError.ContractMismatch { player_id: player.id }
+    }
+    if buyer.squad.len() >= MAX_SQUAD_SIZE {
+        fail ClubTransferError.SquadFull { size: buyer.squad.len() }
+    }
+    if buyer.player(player.id).is_some() {
+        fail ClubTransferError.PlayerAlreadyInClub { player_id: player.id }
+    }
+    let funds = reserve_transfer_funds(mut buyer.ledger, fee, new_contract) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+    buyer.squad.push(player)
+    funds
+}
+
+/// Phase 2 of an inter-club transfer: deposits the linear `TransferFunds` token into `seller`
+/// and removes `player_id` and their contract. Caller must verify `seller.can_sell_player(player_id)`
+/// before calling `debit_incoming_transfer`.
+pub fn credit_outgoing_sale(
+    mut seller: VerifiedClub,
+    player_id: PlayerId,
+    move funds: TransferFunds,
+) -> Option<Contract> {
+    deposit_transfer_funds(mut seller.ledger, move funds)
+    if find_club_player_idx(seller.squad, player_id) is .Some(idx) {
+        let _ = seller.squad.try_remove(idx)
+    }
+    (try release_contract(mut seller.ledger, player_id)).ok()
+}
+
+/// Atomically signs an external/free-agent player into `buyer`, paying `fee` out of the league.
+pub fn sign_external_player(
+    mut buyer: VerifiedClub,
+    player: Player,
+    fee: MoneyEur,
+    contract: Contract,
+) -> MoneyEur fails { ClubTransferError } {
+    if contract.player_id != player.id {
+        fail ClubTransferError.ContractMismatch { player_id: player.id }
+    }
+    if buyer.squad.len() >= MAX_SQUAD_SIZE {
+        fail ClubTransferError.SquadFull { size: buyer.squad.len() }
+    }
+    if buyer.player(player.id).is_some() {
+        fail ClubTransferError.PlayerAlreadyInClub { player_id: player.id }
+    }
+    let funds = reserve_transfer_funds(mut buyer.ledger, fee, contract) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+    buyer.squad.push(player)
+    pay_out_of_league(move funds)
+}
+
+/// Releases a player from `club` to the free-agent pool while preserving squad size and GK cover.
+pub fn release_club_player(mut club: VerifiedClub, player_id: PlayerId) -> Player fails { ClubTransferError } {
+    if club.squad.len() <= MIN_SQUAD_SIZE {
+        fail ClubTransferError.SquadAtMinimum { size: club.squad.len() }
+    }
+    let .Some(idx) = find_club_player_idx(club.squad, player_id) else {
+        fail ClubTransferError.PlayerNotInClub { player_id }
+    }
+    let player = club.squad[idx]
+    if player.is_goalkeeper && club.goalkeeper_count() <= MIN_SQUAD_GOALKEEPERS {
+        fail ClubTransferError.GoalkeeperCoverRequired { count: club.goalkeeper_count() }
+    }
+    let _ = release_contract(mut club.ledger, player_id) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+    let _ = club.squad.try_remove(idx)
+    player
+}
+
+/// Renews an existing squad player's contract within the club's weekly wage cap.
+pub fn renew_club_contract(mut club: VerifiedClub, updated: Contract) fails { ClubTransferError } {
+    if club.player(updated.player_id).is_none() {
+        fail ClubTransferError.PlayerNotInClub { player_id: updated.player_id }
+    }
+    renew_contract(mut club.ledger, updated) catch {
+        e => fail ClubTransferError.Finance { cause: e }
+    }
+}

@@ -1,0 +1,415 @@
+namespace sim.season
+
+/// Listing status distinguishing league-owned transfer-listed players from external/free-agent targets.
+@derive(Copy, Eq, Show)
+pub enum ListingOrigin {
+    ClubListed { seller: sim.domain.ClubId }
+    ExternalMarket
+}
+
+/// Single player available on the transfer market pool.
+@derive(Copy, Eq, Show)
+pub struct MarketListing {
+    pub player: sim.domain.Player
+    pub origin: ListingOrigin
+    pub asking_price: sim.domain.MoneyEur
+    pub min_weekly_wage: sim.domain.MoneyEur
+}
+
+/// Authoritative transfer market pool holding listed league players and out-of-contract/external players.
+pub struct TransferMarketPool {
+    priv listings: Vec<MarketListing>
+}
+
+/// Creates a market pool from an initial list of listings.
+pub fn TransferMarketPool.new(move listings: Vec<MarketListing>) -> TransferMarketPool {
+    TransferMarketPool { listings: move listings }
+}
+
+/// Read-only view of all active market listings.
+pub fn TransferMarketPool.listings_view(pool: TransferMarketPool) -> [MarketListing] {
+    pool.listings
+}
+
+/// Looks up an active listing for `player_id`, if present.
+pub fn TransferMarketPool.find_listing(pool: TransferMarketPool, player_id: sim.domain.PlayerId) -> Option<MarketListing> {
+    for l in pool.listings {
+        if l.player.id == player_id { return .Some(l) }
+    }
+    .None
+}
+
+/// Adds or replaces a listing in the pool.
+pub fn TransferMarketPool.upsert_listing(mut pool: TransferMarketPool, listing: MarketListing) {
+    for i in 0..pool.listings.len() {
+        if pool.listings[i].player.id == listing.player.id {
+            pool.listings[i] = listing
+            return
+        }
+    }
+    pool.listings.push(listing)
+}
+
+/// Removes a listing for `player_id` once a transfer clears or a player is released.
+pub fn TransferMarketPool.remove_listing(mut pool: TransferMarketPool, player_id: sim.domain.PlayerId) {
+    for i in 0..pool.listings.len() {
+        if pool.listings[i].player.id == player_id {
+            let _ = pool.listings.try_remove(i)
+            return
+        }
+    }
+}
+
+/// Untrusted transfer order crossing from an agent or TUI boundary.
+@derive(Copy, Eq, Show)
+pub enum RawTransferOrder {
+    BidForPlayer {
+        player_id: sim.domain.PlayerId
+        fee: sim.domain.MoneyEur
+        offered_weekly_wage: sim.domain.MoneyEur
+        years: u8
+        role: sim.domain.SquadRole
+    }
+    ListForSale {
+        player_id: sim.domain.PlayerId
+        asking_price: sim.domain.MoneyEur
+    }
+    ReleaseOrSell {
+        player_id: sim.domain.PlayerId
+    }
+    RenewContract {
+        player_id: sim.domain.PlayerId
+        new_weekly_wage: sim.domain.MoneyEur
+        years: u8
+        role: sim.domain.SquadRole
+    }
+}
+
+/// Typed errors when parsing transfer orders against the current `SeasonPhase` and `VerifiedClub`.
+@derive(Copy, Eq, Show)
+pub enum TransferParseError {
+    WindowClosed
+    NegativeAmount { amount: sim.domain.MoneyEur }
+    InsufficientBudget { requested: sim.domain.MoneyEur, available: sim.domain.MoneyEur }
+    InsufficientWageHeadroom { requested: sim.domain.MoneyEur, available: sim.domain.MoneyEur }
+    SquadFull { size: u64 }
+    CannotSellOrRelease { player_id: sim.domain.PlayerId }
+    PlayerNotInClub { player_id: sim.domain.PlayerId }
+    AlreadyInClub { player_id: sim.domain.PlayerId }
+    InvalidContractYears { years: u8 }
+}
+
+/// Proof-carrying transfer order sealed to `sim.season` (cannot be constructed outside an open window).
+@derive(Copy, Eq, Show)
+pub struct VerifiedTransferOrder {
+    priv club_id: sim.domain.ClubId
+    priv order: RawTransferOrder
+}
+
+/// Owning club of the verified order.
+pub fn VerifiedTransferOrder.club_id(v: VerifiedTransferOrder) -> sim.domain.ClubId {
+    v.club_id
+}
+
+/// Underlying validated order action.
+pub fn VerifiedTransferOrder.order(v: VerifiedTransferOrder) -> RawTransferOrder {
+    v.order
+}
+
+/// Parses untrusted transfer orders for `club` against `phase`.
+/// Fails immediately with `WindowClosed` during `MatchWeek` or `Completed`.
+pub fn parse_transfer_orders(
+    phase: SeasonPhase,
+    club: sim.domain.VerifiedClub,
+    orders: [RawTransferOrder],
+) -> Vec<VerifiedTransferOrder> fails { TransferParseError } {
+    match phase {
+        .SummerWindow { .. } | .WinterWindow { .. } => {}
+        .MatchWeek { .. } | .Completed => fail TransferParseError.WindowClosed
+    }
+
+    let out = Vec.with_capacity<VerifiedTransferOrder>(orders.len())
+    let budget_avail = club.ledger_view().transfer_budget().raw
+    let wage_avail = club.ledger_view().wage_headroom().raw
+
+    for ord in orders {
+        match ord {
+            .BidForPlayer { player_id, fee, offered_weekly_wage, years, .. } => {
+                if fee.raw < 0 { fail TransferParseError.NegativeAmount { amount: fee } }
+                if offered_weekly_wage.raw < 0 {
+                    fail TransferParseError.NegativeAmount { amount: offered_weekly_wage }
+                }
+                if years == 0 || years > 5 {
+                    fail TransferParseError.InvalidContractYears { years }
+                }
+                if club.squad_size() >= sim.domain.MAX_SQUAD_SIZE {
+                    fail TransferParseError.SquadFull { size: club.squad_size() }
+                }
+                if club.player(player_id).is_some() {
+                    fail TransferParseError.AlreadyInClub { player_id }
+                }
+                if fee.raw > budget_avail {
+                    fail TransferParseError.InsufficientBudget {
+                        requested: fee,
+                        available: sim.domain.MoneyEur { raw: budget_avail },
+                    }
+                }
+                if offered_weekly_wage.raw > wage_avail {
+                    fail TransferParseError.InsufficientWageHeadroom {
+                        requested: offered_weekly_wage,
+                        available: sim.domain.MoneyEur { raw: wage_avail },
+                    }
+                }
+            }
+            .ListForSale { player_id, asking_price } => {
+                if asking_price.raw < 0 {
+                    fail TransferParseError.NegativeAmount { amount: asking_price }
+                }
+                if !club.can_sell_player(player_id) {
+                    fail TransferParseError.CannotSellOrRelease { player_id }
+                }
+            }
+            .ReleaseOrSell { player_id } => {
+                if !club.can_sell_player(player_id) {
+                    fail TransferParseError.CannotSellOrRelease { player_id }
+                }
+            }
+            .RenewContract { player_id, new_weekly_wage, years, .. } => {
+                if new_weekly_wage.raw < 0 {
+                    fail TransferParseError.NegativeAmount { amount: new_weekly_wage }
+                }
+                if years == 0 || years > 5 {
+                    fail TransferParseError.InvalidContractYears { years }
+                }
+                if club.player(player_id).is_none() {
+                    fail TransferParseError.PlayerNotInClub { player_id }
+                }
+            }
+        }
+        out.push(VerifiedTransferOrder { club_id: club.id(), order: ord })
+    }
+
+    out
+}
+
+/// Completed transfer clearing record for telemetry and conservation auditing.
+@derive(Copy, Eq, Show)
+pub struct CompletedTransfer {
+    pub player_id: sim.domain.PlayerId
+    pub buyer: sim.domain.ClubId
+    pub seller: Option<sim.domain.ClubId>
+    pub fee: sim.domain.MoneyEur
+}
+
+/// Summary emitted by one transfer week clearing pass.
+pub struct TransferWeekReport {
+    pub completed_transfers: Vec<CompletedTransfer>
+    pub external_spend_eur: sim.domain.MoneyEur
+    pub releases_count: u32
+    pub renewals_count: u32
+}
+
+priv fn find_club_idx(clubs: [sim.domain.VerifiedClub], club_id: sim.domain.ClubId) -> Option<u64> {
+    for i in 0..clubs.len() {
+        if clubs[i].id() == club_id { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct PendingBid {
+    buyer: sim.domain.ClubId
+    player_id: sim.domain.PlayerId
+    fee: sim.domain.MoneyEur
+    offered_weekly_wage: sim.domain.MoneyEur
+    years: u8
+    role: sim.domain.SquadRole
+    tie_breaker: u64
+}
+
+/// Deterministically resolves one week of submitted transfer orders across all league clubs:
+/// 1. Applies `ListForSale`, `RenewContract`, and `ReleaseOrSell` orders,
+/// 2. Resolves `BidForPlayer` orders per target player (highest fee meeting seller's asking price
+///    or release clause, tie-broken via `mut rng`),
+/// 3. Transfers `Player` + `Contract` atomically between buyer and seller ledgers while preserving
+///    `18..=25` squad size, `>= 2` GKs, player uniqueness, and exact currency conservation.
+pub fn resolve_transfer_week(
+    mut clubs: [sim.domain.VerifiedClub],
+    mut pool: TransferMarketPool,
+    orders: [VerifiedTransferOrder],
+    mut rng: std.rand.Rng,
+) -> TransferWeekReport {
+    let completed: Vec<CompletedTransfer> = []
+    let external_spend: i64 = 0
+    let releases: u32 = 0
+    let renewals: u32 = 0
+    let bids: Vec<PendingBid> = []
+
+    // Pass 1: listings, renewals, releases; collect bids with deterministic tie-breaker keys.
+    for v_ord in orders {
+        let club_id = v_ord.club_id
+        match v_ord.order {
+            .ListForSale { player_id, asking_price } => {
+                if find_club_idx(clubs, club_id) is .Some(c_idx) {
+                    if clubs[c_idx].can_sell_player(player_id) {
+                        if clubs[c_idx].player(player_id) is .Some(p) {
+                            let min_w = if clubs[c_idx].ledger_view().contract_for(player_id) is .Some(c) {
+                                c.weekly_wage
+                            } else {
+                                sim.domain.MoneyEur.zero()
+                            }
+                            pool.upsert_listing(MarketListing {
+                                player: p,
+                                origin: .ClubListed { seller: club_id },
+                                asking_price,
+                                min_weekly_wage: min_w,
+                            })
+                        }
+                    }
+                }
+            }
+            .RenewContract { player_id, new_weekly_wage, years, role } => {
+                if find_club_idx(clubs, club_id) is .Some(c_idx) {
+                    let old_clause: Option<sim.domain.MoneyEur> =
+                        if clubs[c_idx].ledger_view().contract_for(player_id) is .Some(old_c) {
+                            old_c.release_clause
+                        } else {
+                            .None
+                        }
+                    let updated = sim.domain.Contract {
+                        player_id,
+                        weekly_wage: new_weekly_wage,
+                        years_remaining: years,
+                        role,
+                        release_clause: old_clause,
+                    }
+                    let res = try sim.domain.renew_club_contract(mut clubs[c_idx], updated)
+                    if res.is_ok() {
+                        renewals += 1
+                    }
+                }
+            }
+            .ReleaseOrSell { player_id } => {
+                if find_club_idx(clubs, club_id) is .Some(c_idx) {
+                    let res = try sim.domain.release_club_player(mut clubs[c_idx], player_id)
+                    if res is .Ok(released_player) {
+                        releases += 1
+                        pool.upsert_listing(MarketListing {
+                            player: released_player,
+                            origin: .ExternalMarket,
+                            asking_price: sim.domain.MoneyEur.zero(),
+                            min_weekly_wage: sim.domain.MoneyEur { raw: 5_000 },
+                        })
+                    }
+                }
+            }
+            .BidForPlayer { player_id, fee, offered_weekly_wage, years, role } => {
+                bids.push(PendingBid {
+                    buyer: club_id,
+                    player_id,
+                    fee,
+                    offered_weekly_wage,
+                    years,
+                    role,
+                    tie_breaker: rng.next(),
+                })
+            }
+        }
+    }
+
+    // Pass 2: sort bids by target player_id, then highest fee, then deterministic tie_breaker.
+    bids.sort_by { a, b =>
+        if a.player_id.raw != b.player_id.raw {
+            a.player_id.raw.cmp(b.player_id.raw)
+        } else if a.fee.raw != b.fee.raw {
+            b.fee.raw.cmp(a.fee.raw)
+        } else {
+            b.tie_breaker.cmp(a.tie_breaker)
+        }
+    }
+
+    // Pass 3: clear at most one winning bid per distinct target player_id.
+    let cleared_players = Set.new<sim.domain.PlayerId>()
+    for bid in bids {
+        if cleared_players.contains(bid.player_id) { continue }
+        let .Some(listing) = pool.find_listing(bid.player_id) else { continue }
+        if bid.offered_weekly_wage.raw < listing.min_weekly_wage.raw { continue }
+        let .Some(buyer_idx) = find_club_idx(clubs, bid.buyer) else { continue }
+
+        let new_contract = sim.domain.Contract {
+            player_id: bid.player_id,
+            weekly_wage: bid.offered_weekly_wage,
+            years_remaining: bid.years,
+            role: bid.role,
+            release_clause: .None,
+        }
+
+        match listing.origin {
+            .ExternalMarket => {
+                if bid.fee.raw < listing.asking_price.raw { continue }
+                let res = try sim.domain.sign_external_player(
+                    mut clubs[buyer_idx],
+                    listing.player,
+                    bid.fee,
+                    new_contract,
+                )
+                if res is .Ok(paid) {
+                    external_spend += paid.raw
+                    let _ = cleared_players.insert(bid.player_id)
+                    pool.remove_listing(bid.player_id)
+                    completed.push(CompletedTransfer {
+                        player_id: bid.player_id,
+                        buyer: bid.buyer,
+                        seller: .None,
+                        fee: paid,
+                    })
+                }
+            }
+            .ClubListed { seller } => {
+                if seller == bid.buyer { continue }
+                let .Some(seller_idx) = find_club_idx(clubs, seller) else { continue }
+                if !clubs[seller_idx].can_sell_player(bid.player_id) { continue }
+                let .Some(moving_player) = clubs[seller_idx].player(bid.player_id) else { continue }
+
+                // Accept if bid meets asking_price OR triggers the contract's release_clause.
+                let reserve_raw = if clubs[seller_idx].ledger_view().contract_for(bid.player_id) is .Some(c) {
+                    if c.release_clause is .Some(clause) {
+                        std.num.min(listing.asking_price.raw, clause.raw)
+                    } else {
+                        listing.asking_price.raw
+                    }
+                } else {
+                    listing.asking_price.raw
+                }
+                if bid.fee.raw < reserve_raw { continue }
+
+                match move (try sim.domain.debit_incoming_transfer(
+                    mut clubs[buyer_idx],
+                    moving_player,
+                    bid.fee,
+                    new_contract,
+                )) {
+                    .Ok(funds) => {
+                        let _ = sim.domain.credit_outgoing_sale(mut clubs[seller_idx], bid.player_id, move funds)
+                        let _ = cleared_players.insert(bid.player_id)
+                        pool.remove_listing(bid.player_id)
+                        completed.push(CompletedTransfer {
+                            player_id: bid.player_id,
+                            buyer: bid.buyer,
+                            seller: .Some(seller),
+                            fee: bid.fee,
+                        })
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+
+    TransferWeekReport {
+        completed_transfers: move completed,
+        external_spend_eur: sim.domain.MoneyEur { raw: external_spend },
+        releases_count: releases,
+        renewals_count: renewals,
+    }
+}
