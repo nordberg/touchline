@@ -58,7 +58,17 @@ pub fn run_smoke_campaign(
         let plan_res = try bench.ports.ManagerAgent.submit_match_plan(ctx)
         if plan_res is .Ok(plan) {
             let rng = sim.match_engine.derive_fixture_rng(cfg.master_seed, t, fixture_id)
-            let summary = sim.match_engine.simulate_fixture(fixture_id, plan, rival_plan, mut rng)
+            let report = sim.match_engine.simulate_fixture(
+                fixture_id,
+                managed_squad,
+                plan,
+                75,
+                managed_squad,
+                rival_plan,
+                75,
+                mut rng,
+            )
+            let summary = report.summary
             row = row.record_result(summary.home_goals, summary.away_goals)
             xg_for = summary.home_xg_milli
             xg_against = summary.away_xg_milli

@@ -1,0 +1,337 @@
+namespace sim.match_engine
+
+priv fn make_match_player(
+    raw_id: u32,
+    is_gk: bool,
+    rating: sim.domain.Rating,
+    defending: sim.domain.Rating,
+    stamina: sim.domain.Percentage,
+) -> sim.domain.Player {
+    sim.domain.Player {
+        id: sim.domain.PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        age: 25,
+        defending,
+        passing: rating,
+        finishing: rating,
+        pressing: rating,
+        pace: rating,
+        goalkeeping: if is_gk { rating } else { 20 },
+        composure: rating,
+        aerial: rating,
+        tactical_iq: rating,
+        stamina,
+        morale: 80,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Either,
+    }
+}
+
+priv fn make_balanced_squad(rating: sim.domain.Rating, starter_stamina: sim.domain.Percentage) -> Vec<sim.domain.Player> {
+    let squad = Vec.with_capacity<sim.domain.Player>(18)
+    squad.push(make_match_player(1, true, rating, rating, starter_stamina))
+    for id in 2u32..=11u32 {
+        squad.push(make_match_player(id, false, rating, rating, starter_stamina))
+    }
+    // Fresh bench players ready to enter.
+    for id in 12u32..=18u32 {
+        squad.push(make_match_player(id, false, rating, rating, 98))
+    }
+    squad
+}
+
+/// Builds a standard 4-4-2 lineup draft across all 5 pitch channels.
+/// Slot layout:
+/// - id 2: LB (row 0, ch 0)
+/// - id 3: LCB (row 0, ch 1)
+/// - id 4: RCB (row 0, ch 3)
+/// - id 5: RB (row 0, ch 4)
+/// - id 6..9: Midfield (row 1, ch 0, 1, 3, 4)
+/// - id 10..11: Strikers (row 3, ch 1, 3)
+priv fn standard_442_draft() -> sim.domain.RawLineupDraft {
+    let outfield: Vec<sim.domain.OutfieldSlot> = [
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 2 }, zone: sim.domain.PitchZone { row: 0, channel: 0 }, role: .FullBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 3 }, zone: sim.domain.PitchZone { row: 0, channel: 1 }, role: .CenterBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 4 }, zone: sim.domain.PitchZone { row: 0, channel: 3 }, role: .CenterBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 5 }, zone: sim.domain.PitchZone { row: 0, channel: 4 }, role: .FullBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 6 }, zone: sim.domain.PitchZone { row: 1, channel: 0 }, role: .Winger },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 7 }, zone: sim.domain.PitchZone { row: 1, channel: 1 }, role: .BoxToBox },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 8 }, zone: sim.domain.PitchZone { row: 1, channel: 3 }, role: .BoxToBox },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 9 }, zone: sim.domain.PitchZone { row: 1, channel: 4 }, role: .Winger },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 10 }, zone: sim.domain.PitchZone { row: 3, channel: 1 }, role: .Striker },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 11 }, zone: sim.domain.PitchZone { row: 3, channel: 3 }, role: .Striker },
+    ]
+    let bench: Vec<sim.domain.PlayerId> = [
+        sim.domain.PlayerId { raw: 12 },
+        sim.domain.PlayerId { raw: 13 },
+        sim.domain.PlayerId { raw: 14 },
+        sim.domain.PlayerId { raw: 15 },
+        sim.domain.PlayerId { raw: 16 },
+    ]
+    sim.domain.RawLineupDraft {
+        goalkeeper: sim.domain.PlayerId { raw: 1 },
+        outfield: move outfield,
+        bench: move bench,
+    }
+}
+
+priv fn build_plan(
+    squad: [sim.domain.Player],
+    profile: sim.tactics.TacticalProfile,
+    move rules: Vec<sim.tactics.TouchlineRule>,
+) -> sim.tactics.VerifiedMatchPlan fails { sim.tactics.MatchPlanParseError } {
+    sim.tactics.parse_match_plan(
+        squad,
+        sim.tactics.RawMatchPlanDraft {
+            lineup: standard_442_draft(),
+            profile,
+            rules: move rules,
+        },
+    )?
+}
+
+priv fn match_points(scored: u8, conceded: u8) -> u32 {
+    if scored > conceded {
+        3
+    } else if scored == conceded {
+        1
+    } else {
+        0
+    }
+}
+
+test "half-time telemetry and VerifiedHalfTimePlan apply cleanly with zero stoppage-window cost" {
+    let squad = make_balanced_squad(78, 90)
+    let profile = sim.tactics.TacticalProfile {
+        press: .HighPress,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+    let home_plan = build_plan(squad, profile, [])?
+    let away_plan = build_plan(squad, profile, [])?
+
+    let rng = derive_fixture_rng(sim.domain.SeasonSeed { raw: 2026_0204 }, 0, sim.domain.FixtureId { raw: 1 })
+    let ht = simulate_first_half(
+        sim.domain.FixtureId { raw: 1 },
+        squad,
+        home_plan,
+        80,
+        squad,
+        away_plan,
+        80,
+        mut rng,
+    )
+
+    // First half ran possessions and drained stamina from starters.
+    let home_poss_total: u32 = 0
+    for z in 0u64..ZONE_COUNT {
+        home_poss_total += ht.telemetry.home_zone_possessions[z].to_u32()
+    }
+    assert home_poss_total > 20
+
+    // Reject invalid half-time sub naming goalkeeper.
+    let bad_ht = try parse_half_time_plan(
+        ht.home_roster_view(),
+        RawHalfTimePlan {
+            next_profile: .None,
+            substitutions: [
+                RawHalfTimeSub {
+                    off_starter: sim.domain.PlayerId { raw: 1 },
+                    on_bench: sim.domain.PlayerId { raw: 12 },
+                    zone: sim.domain.PitchZone { row: 1, channel: 2 },
+                    role: .HoldingMid,
+                },
+            ],
+        },
+    )
+    assert bad_ht is .Err(HalfTimeParseError.PlayerNotOnPitch { .. })
+
+    // Parse a valid half-time sub + tactical shift.
+    let valid_ht = parse_half_time_plan(
+        ht.home_roster_view(),
+        RawHalfTimePlan {
+            next_profile: .Some(sim.tactics.TacticalProfile {
+                press: .LowBlock,
+                progression: .VerticalCounter,
+                focus: .HalfSpaces,
+            }),
+            substitutions: [
+                RawHalfTimeSub {
+                    off_starter: sim.domain.PlayerId { raw: 10 },
+                    on_bench: sim.domain.PlayerId { raw: 12 },
+                    zone: sim.domain.PitchZone { row: 3, channel: 1 },
+                    role: .Striker,
+                },
+            ],
+        },
+    )?
+    assert valid_ht.substitutions_slice().len() == 1
+
+    let report = simulate_second_half(move ht, .Some(move valid_ht), .None, mut rng)
+    assert report.summary.possessions_played >= 120
+    // Verify player 12 entered at half-time and logged second-half minutes.
+    let found_sub: bool = false
+    for ps in report.home_players {
+        if ps.player.id == (sim.domain.PlayerId { raw: 12 }) {
+            assert ps.minutes_played >= 40
+            found_sub = true
+        }
+    }
+    assert found_sub
+}
+
+test "causal proof 1: fresh squad (stamina 95) outperforms fatigued squad (stamina 35) over 200 paired seeds" {
+    let fresh_squad = make_balanced_squad(78, 95)
+    let tired_squad = make_balanced_squad(78, 35)
+    let profile = sim.tactics.TacticalProfile {
+        press: .MidBlock,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+    let fresh_plan = build_plan(fresh_squad, profile, [])?
+    let tired_plan = build_plan(tired_squad, profile, [])?
+
+    let fresh_points: u32 = 0
+    let tired_points: u32 = 0
+    let fresh_xg: u64 = 0
+    let tired_xg: u64 = 0
+    let seed = sim.domain.SeasonSeed { raw: 100_001 }
+
+    for t in 0u32..200u32 {
+        let fid = sim.domain.FixtureId { raw: 1 }
+        let rng = derive_fixture_rng(seed, t, fid)
+        let rep = simulate_fixture(fid, fresh_squad, fresh_plan, 80, tired_squad, tired_plan, 80, mut rng)
+        fresh_points += match_points(rep.summary.home_goals, rep.summary.away_goals)
+        tired_points += match_points(rep.summary.away_goals, rep.summary.home_goals)
+        fresh_xg += rep.summary.home_xg_milli.to_u64()
+        tired_xg += rep.summary.away_xg_milli.to_u64()
+    }
+
+    assert fresh_points > tired_points + 40
+    assert fresh_xg > tired_xg
+}
+
+test "causal proof 2: minute-60 stamina-replacement TouchlineRules outperform 0-sub CounterPress over 200 paired seeds" {
+    let squad_a = make_balanced_squad(78, 72)
+    let squad_b = make_balanced_squad(78, 72)
+    let counter_press = sim.tactics.TacticalProfile {
+        press: .CounterPress,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+
+    // 5 fresh bench players replace fatigued midfield/attackers at minute 60.
+    let sub_rules: Vec<sim.tactics.TouchlineRule> = [
+        sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition { from_minute: 58, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 6 },
+                on_bench: sim.domain.PlayerId { raw: 12 },
+                zone: sim.domain.PitchZone { row: 1, channel: 0 },
+                role: .Winger,
+            },
+        },
+        sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition { from_minute: 58, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 7 },
+                on_bench: sim.domain.PlayerId { raw: 13 },
+                zone: sim.domain.PitchZone { row: 1, channel: 1 },
+                role: .BoxToBox,
+            },
+        },
+        sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition { from_minute: 58, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 8 },
+                on_bench: sim.domain.PlayerId { raw: 14 },
+                zone: sim.domain.PitchZone { row: 1, channel: 3 },
+                role: .BoxToBox,
+            },
+        },
+        sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition { from_minute: 60, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 10 },
+                on_bench: sim.domain.PlayerId { raw: 15 },
+                zone: sim.domain.PitchZone { row: 3, channel: 1 },
+                role: .Striker,
+            },
+        },
+        sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition { from_minute: 60, to_minute: 90, score: .AnyScore },
+            action: .Substitute {
+                off_starter: sim.domain.PlayerId { raw: 11 },
+                on_bench: sim.domain.PlayerId { raw: 16 },
+                zone: sim.domain.PitchZone { row: 3, channel: 3 },
+                role: .Striker,
+            },
+        },
+    ]
+
+    let plan_with_subs = build_plan(squad_a, counter_press, move sub_rules)?
+    let plan_no_subs = build_plan(squad_b, counter_press, [])?
+
+    let sub_points: u32 = 0
+    let nosub_points: u32 = 0
+    let sub_xg: u64 = 0
+    let nosub_xg: u64 = 0
+    let seed = sim.domain.SeasonSeed { raw: 200_002 }
+
+    for t in 0u32..200u32 {
+        let fid = sim.domain.FixtureId { raw: 2 }
+        let rng = derive_fixture_rng(seed, t, fid)
+        let rep = simulate_fixture(fid, squad_a, plan_with_subs, 80, squad_b, plan_no_subs, 80, mut rng)
+        assert rep.summary.home_triggers_fired > 0
+        sub_points += match_points(rep.summary.home_goals, rep.summary.away_goals)
+        nosub_points += match_points(rep.summary.away_goals, rep.summary.home_goals)
+        sub_xg += rep.summary.home_xg_milli.to_u64()
+        nosub_xg += rep.summary.away_xg_milli.to_u64()
+    }
+
+    assert sub_points > nosub_points
+    assert sub_xg > nosub_xg
+}
+
+test "causal proof 3: LeftOverload vs weak RB (45 def) generates higher xG than RightOverload vs strong LB (90 def)" {
+    let att_squad = make_balanced_squad(78, 92)
+
+    // Build asymmetric opponent: LB (id 2, ch 0) has defending = 90; RB (id 5, ch 4) has defending = 45.
+    let def_squad = make_balanced_squad(75, 92)
+    def_squad[1] = make_match_player(2, false, 75, 90, 92)
+    def_squad[4] = make_match_player(5, false, 75, 45, 92)
+
+    let left_overload = build_plan(
+        att_squad,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .LeftOverload },
+        [],
+    )?
+    let right_overload = build_plan(
+        att_squad,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .RightOverload },
+        [],
+    )?
+    let opp_plan = build_plan(
+        def_squad,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .BalancedWidth },
+        [],
+    )?
+
+    let left_xg: u64 = 0
+    let right_xg: u64 = 0
+    let seed = sim.domain.SeasonSeed { raw: 300_003 }
+
+    for t in 0u32..200u32 {
+        let fid = sim.domain.FixtureId { raw: 3 }
+        let rng_l = derive_fixture_rng(seed, t, fid)
+        let rep_l = simulate_fixture(fid, att_squad, left_overload, 80, def_squad, opp_plan, 80, mut rng_l)
+        left_xg += rep_l.summary.home_xg_milli.to_u64()
+
+        let rng_r = derive_fixture_rng(seed, t, fid)
+        let rep_r = simulate_fixture(fid, att_squad, right_overload, 80, def_squad, opp_plan, 80, mut rng_r)
+        right_xg += rep_r.summary.home_xg_milli.to_u64()
+    }
+
+    assert left_xg > right_xg
+}

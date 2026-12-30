@@ -1,6 +1,6 @@
 namespace sim.match_engine
 
-/// Immutable match simulation output using integer milli-xG (`1000 == 1.000 xG`) for bit-exact
+/// Immutable match simulation summary using integer milli-xG (`1000 == 1.000 xG`) for bit-exact
 /// cross-platform determinism with zero floating-point rounding drift.
 @derive(Copy, Eq, Show)
 pub struct MatchSummary {
@@ -14,6 +14,153 @@ pub struct MatchSummary {
     pub away_triggers_fired: u8
 }
 
+/// First-half spatial and physical telemetry exposed at Minute 45 for half-time revision.
+@derive(Eq, Show)
+pub struct HalfTimeTelemetry {
+    pub fixture_id: sim.domain.FixtureId
+    pub home_goals: u8
+    pub away_goals: u8
+    pub home_xg_milli: u32
+    pub away_xg_milli: u32
+    pub home_zone_possessions: [u16; 20]
+    pub away_zone_possessions: [u16; 20]
+    pub home_turnovers_by_row: [u16; 4]
+    pub away_turnovers_by_row: [u16; 4]
+    pub home_players: Vec<sim.tactics.MatchPlayerState>
+    pub away_players: Vec<sim.tactics.MatchPlayerState>
+}
+
+/// Untrusted single substitution request inside a half-time plan.
+@derive(Copy, Eq, Show)
+pub struct RawHalfTimeSub {
+    pub off_starter: sim.domain.PlayerId
+    pub on_bench: sim.domain.PlayerId
+    pub zone: sim.domain.PitchZone
+    pub role: sim.domain.OutfieldRole
+}
+
+/// Untrusted half-time tactical and substitution draft.
+pub struct RawHalfTimePlan {
+    pub next_profile: Option<sim.tactics.TacticalProfile>
+    pub substitutions: Vec<RawHalfTimeSub>
+}
+
+/// Typed errors when parsing a half-time plan against a live Minute-45 `ActiveMatchRoster`.
+@derive(Copy, Eq, Show)
+pub enum HalfTimeParseError {
+    SubQuotaExceeded { used: u8, requested: u64 }
+    PlayerNotOnPitch { player_id: sim.domain.PlayerId }
+    SubNotOnBench { player_id: sim.domain.PlayerId }
+    DuplicateSubOff { player_id: sim.domain.PlayerId }
+    DuplicateSubOn { player_id: sim.domain.PlayerId }
+}
+
+/// Proof-carrying half-time revision sealed to `sim.match_engine`.
+/// Applying a `VerifiedHalfTimePlan` consumes `subs_used` up to 5 but 0 of the 3 in-play
+/// substitution stoppage windows per IFAB rules.
+pub struct VerifiedHalfTimePlan {
+    priv next_profile: Option<sim.tactics.TacticalProfile>
+    priv substitutions: Vec<RawHalfTimeSub>
+}
+
+/// Read-only view of the planned tactical shift, if any.
+pub fn VerifiedHalfTimePlan.next_profile(plan: VerifiedHalfTimePlan) -> Option<sim.tactics.TacticalProfile> {
+    plan.next_profile
+}
+
+/// Read-only slice of verified half-time substitutions.
+pub fn VerifiedHalfTimePlan.substitutions_slice(plan: VerifiedHalfTimePlan) -> [RawHalfTimeSub] {
+    plan.substitutions
+}
+
+/// Parses an untrusted `RawHalfTimePlan` against the live Minute-45 `ActiveMatchRoster`.
+pub fn parse_half_time_plan(
+    roster: sim.tactics.ActiveMatchRoster,
+    move draft: RawHalfTimePlan,
+) -> VerifiedHalfTimePlan fails { HalfTimeParseError } {
+    let used = roster.subs_used()
+    if used.to_u64() + draft.substitutions.len() > sim.tactics.MAX_SUBSTITUTIONS.to_u64() {
+        fail HalfTimeParseError.SubQuotaExceeded { used, requested: draft.substitutions.len() }
+    }
+
+    let seen_off = Set.new<sim.domain.PlayerId>()
+    let seen_on = Set.new<sim.domain.PlayerId>()
+    let gk_id = roster.goalkeeper_id()
+
+    for sub in draft.substitutions {
+        if !seen_off.insert(sub.off_starter) {
+            fail HalfTimeParseError.DuplicateSubOff { player_id: sub.off_starter }
+        }
+        if !seen_on.insert(sub.on_bench) {
+            fail HalfTimeParseError.DuplicateSubOn { player_id: sub.on_bench }
+        }
+        if sub.off_starter == gk_id {
+            fail HalfTimeParseError.PlayerNotOnPitch { player_id: sub.off_starter }
+        }
+        let .Some(off_ps) = roster.player_state(sub.off_starter) else {
+            fail HalfTimeParseError.PlayerNotOnPitch { player_id: sub.off_starter }
+        }
+        if off_ps.status != .OnPitch {
+            fail HalfTimeParseError.PlayerNotOnPitch { player_id: sub.off_starter }
+        }
+        let .Some(on_ps) = roster.player_state(sub.on_bench) else {
+            fail HalfTimeParseError.SubNotOnBench { player_id: sub.on_bench }
+        }
+        if on_ps.status != .OnBench {
+            fail HalfTimeParseError.SubNotOnBench { player_id: sub.on_bench }
+        }
+    }
+
+    VerifiedHalfTimePlan {
+        next_profile: draft.next_profile,
+        substitutions: move draft.substitutions,
+    }
+}
+
+/// Complete post-match report with scoreline, milli-xG, per-player physical/card states,
+/// injuries, and trigger execution traces.
+pub struct MatchReport {
+    pub summary: MatchSummary
+    pub home_players: Vec<sim.tactics.MatchPlayerState>
+    pub away_players: Vec<sim.tactics.MatchPlayerState>
+    pub home_trigger_trace: Vec<sim.tactics.RuleExecutionRecord>
+    pub away_trigger_trace: Vec<sim.tactics.RuleExecutionRecord>
+    pub home_injuries: Vec<sim.domain.PlayerId>
+    pub away_injuries: Vec<sim.domain.PlayerId>
+}
+
+/// Opaque mid-match checkpoint after Minute 45, holding live rosters and first-half telemetry
+/// so callers can optionally parse and supply `VerifiedHalfTimePlan`s before the second half.
+pub struct FirstHalfState {
+    pub telemetry: HalfTimeTelemetry
+    priv fixture_id: sim.domain.FixtureId
+    priv home_roster: sim.tactics.ActiveMatchRoster
+    priv away_roster: sim.tactics.ActiveMatchRoster
+    priv home_cohesion: sim.domain.Percentage
+    priv away_cohesion: sim.domain.Percentage
+    priv home_goals: u8
+    priv away_goals: u8
+    priv home_xg_milli: u32
+    priv away_xg_milli: u32
+    priv possessions_played: u16
+    priv home_triggers_fired: u8
+    priv away_triggers_fired: u8
+    priv home_drain_accum: u32
+    priv away_drain_accum: u32
+    priv home_injuries: Vec<sim.domain.PlayerId>
+    priv away_injuries: Vec<sim.domain.PlayerId>
+}
+
+/// Read-only view of the home team's live Minute-45 roster (for `parse_half_time_plan`).
+pub fn FirstHalfState.home_roster_view(state: FirstHalfState) -> view sim.tactics.ActiveMatchRoster {
+    state.home_roster
+}
+
+/// Read-only view of the away team's live Minute-45 roster (for `parse_half_time_plan`).
+pub fn FirstHalfState.away_roster_view(state: FirstHalfState) -> view sim.tactics.ActiveMatchRoster {
+    state.away_roster
+}
+
 /// Derives an isolated, reproducible PRNG stream for a specific `(seed, trial_index, fixture_id)`
 /// tuple so Common Random Numbers (CRN) remain aligned across models even when earlier agent
 /// choices consume different draws elsewhere in the season.
@@ -25,63 +172,457 @@ pub fn derive_fixture_rng(
     sim.rng.derive_stream(seed, trial_index, .Fixture, fixture_id.raw.to_u64())
 }
 
-priv fn press_tempo_bonus(press: sim.tactics.PressRegime) -> u32 {
-    match press {
-        .LowBlock => 90u32
-        .MidBlock => 100u32
-        .HighPress => 112u32
-        .CounterPress => 116u32
+priv fn tempo_possessions_per_half(style: sim.tactics.ProgressionStyle) -> u64 {
+    match style {
+        .PatientPossession => 66
+        .BalancedBuild => 70
+        .VerticalCounter => 74
+        .DirectChannel => 76
     }
 }
 
-/// Pure, deterministic match simulation entry point (skeleton spine for Phase 2 spatial Markov engine).
-/// Accepts only `VerifiedMatchPlan` proofs so illegal lineups or invalid subs are impossible.
-pub fn simulate_fixture(
-    fixture_id: sim.domain.FixtureId,
-    home_plan: sim.tactics.VerifiedMatchPlan,
-    away_plan: sim.tactics.VerifiedMatchPlan,
+/// Stamina drain per possession in milli-stamina (`1_000 == 1` stamina point).
+/// Across ~140 possessions: LowBlock ~22, MidBlock ~30, HighPress ~44, CounterPress ~52.
+priv fn drain_milli_per_possession(profile: sim.tactics.TacticalProfile) -> u32 {
+    let press_drain: u32 = match profile.press {
+        .LowBlock => 155
+        .MidBlock => 215
+        .HighPress => 315
+        .CounterPress => 370
+    }
+    let style_drain: u32 = match profile.progression {
+        .PatientPossession => 0
+        .BalancedBuild => 15
+        .VerticalCounter => 30
+        .DirectChannel => 25
+    }
+    press_drain + style_drain
+}
+
+priv fn gk_rating_for(roster: sim.tactics.ActiveMatchRoster) -> sim.domain.Rating {
+    if roster.goalkeeper_state() is .Some(gs) {
+        gs.player.goalkeeping
+    } else {
+        70
+    }
+}
+
+priv fn nearest_defender_in_zone(
+    def_roster: sim.tactics.ActiveMatchRoster,
+    att_zone: sim.domain.PitchZone,
+) -> Option<sim.domain.PlayerId> {
+    let slots = def_roster.outfield_slots()
+    if slots.len() == 0 { return .None }
+    let def_idx = invert_zone_index(att_zone.index())
+    let target_row = def_idx / 5
+    let target_ch = def_idx % 5
+    let best_id = slots[0].player_id
+    let best_dist: u64 = 100
+    for slot in slots {
+        let sr: u8 = slot.zone.row
+        let sc: u8 = slot.zone.channel
+        let dr = if sr.to_u64() >= target_row { sr.to_u64() - target_row } else { target_row - sr.to_u64() }
+        let dc = if sc.to_u64() >= target_ch { sc.to_u64() - target_ch } else { target_ch - sc.to_u64() }
+        let dist = dr * 2 + dc
+        if dist < best_dist {
+            best_dist = dist
+            best_id = slot.player_id
+        }
+    }
+    .Some(best_id)
+}
+
+priv fn clone_players_snapshot(roster: sim.tactics.ActiveMatchRoster) -> Vec<sim.tactics.MatchPlayerState> {
+    let src = roster.players_view()
+    let out = Vec.with_capacity<sim.tactics.MatchPlayerState>(src.len())
+    for ps in src {
+        out.push(ps)
+    }
+    out
+}
+
+priv fn clone_trace_snapshot(roster: sim.tactics.ActiveMatchRoster) -> Vec<sim.tactics.RuleExecutionRecord> {
+    let src = roster.rule_trace_view()
+    let out = Vec.with_capacity<sim.tactics.RuleExecutionRecord>(src.len())
+    for rec in src {
+        out.push(rec)
+    }
+    out
+}
+
+priv fn apply_verified_ht(
+    mut roster: sim.tactics.ActiveMatchRoster,
+    ht_opt: Option<VerifiedHalfTimePlan>,
+) {
+    let .Some(plan) = ht_opt else { return }
+    let tuples = Vec.with_capacity<(sim.domain.PlayerId, sim.domain.PlayerId, sim.domain.PitchZone, sim.domain.OutfieldRole)>(plan.substitutions.len())
+    for sub in plan.substitutions {
+        tuples.push((sub.off_starter, sub.on_bench, sub.zone, sub.role))
+    }
+    roster.apply_half_time_revision(plan.next_profile, tuples)
+}
+
+priv struct HalfOutcome {
+    home_goals: u8
+    away_goals: u8
+    home_xg_milli: u32
+    away_xg_milli: u32
+    possessions: u16
+    home_triggers_fired: u8
+    away_triggers_fired: u8
+    home_drain_accum: u32
+    away_drain_accum: u32
+    home_zone_poss: [u16; 20]
+    away_zone_poss: [u16; 20]
+    home_turnovers_by_row: [u16; 4]
+    away_turnovers_by_row: [u16; 4]
+}
+
+priv fn run_half(
+    mut home_roster: sim.tactics.ActiveMatchRoster,
+    mut away_roster: sim.tactics.ActiveMatchRoster,
+    home_cohesion: sim.domain.Percentage,
+    away_cohesion: sim.domain.Percentage,
+    start_minute: u8,
+    init_home_goals: u8,
+    init_away_goals: u8,
+    init_home_drain: u32,
+    init_away_drain: u32,
+    mut home_injuries: Vec<sim.domain.PlayerId>,
+    mut away_injuries: Vec<sim.domain.PlayerId>,
     mut rng: std.rand.Rng,
-) -> MatchSummary {
-    let possessions: u64 = 130 + rng.below(31)
-    let home_bonus = press_tempo_bonus(home_plan.initial_profile().press)
-    let away_bonus = press_tempo_bonus(away_plan.initial_profile().press)
+) -> HalfOutcome {
+    let h_tempo = tempo_possessions_per_half(home_roster.profile().progression)
+    let a_tempo = tempo_possessions_per_half(away_roster.profile().progression)
+    let half_poss: u64 = (h_tempo + a_tempo) / 2
 
-    let home_goals: u8 = 0
-    let away_goals: u8 = 0
-    let home_xg_milli: u32 = 0
-    let away_xg_milli: u32 = 0
+    let home_goals = init_home_goals
+    let away_goals = init_away_goals
+    let home_xg: u32 = 0
+    let away_xg: u32 = 0
+    let home_triggers: u8 = 0
+    let away_triggers: u8 = 0
+    let home_drain = init_home_drain
+    let away_drain = init_away_drain
+    let home_zone_poss: [u16; 20] = [0; 20]
+    let away_zone_poss: [u16; 20] = [0; 20]
+    let home_to_row: [u16; 4] = [0; 4]
+    let away_to_row: [u16; 4] = [0; 4]
 
-    for p in 0..possessions {
+    let home_weights = project_zone_weights(home_roster, home_cohesion)
+    let away_weights = project_zone_weights(away_roster, away_cohesion)
+    let last_minute: u8 = start_minute
+
+    for p in 0u64..half_poss {
+        let min_offset: u8 = ((p * 45) / half_poss).to_u8()
+        let cur_minute: u8 = start_minute + min_offset
+        if cur_minute > last_minute {
+            let delta = cur_minute - last_minute
+            home_roster.add_on_pitch_minutes(delta)
+            away_roster.add_on_pitch_minutes(delta)
+            last_minute = cur_minute
+        }
+
         let home_has_ball = p % 2 == 0
-        let roll = rng.below(1000).to_u32()
+        let weights_dirty: bool = false
+
         if home_has_ball {
-            if roll < home_bonus {
-                home_xg_milli += 115
-                if rng.below(1000) < 115 {
+            let trace = simulate_possession(
+                home_weights,
+                away_weights,
+                home_roster.profile(),
+                away_roster.profile(),
+                gk_rating_for(away_roster),
+                home_roster.outfield_slots(),
+                mut rng,
+            )
+            home_zone_poss[trace.final_zone.index()] += 1
+            match trace.outcome {
+                .Goal { xg_milli, .. } => {
                     home_goals += 1
+                    home_xg += xg_milli
                 }
+                .SavedOrMissed { xg_milli, .. } => {
+                    home_xg += xg_milli
+                }
+                .Turnover { at_zone } => {
+                    let r: u8 = at_zone.row
+                    home_to_row[r.to_u64()] += 1
+                }
+                .FoulStoppage { card, injured } => {
+                    if card != .NoCard {
+                        if nearest_defender_in_zone(away_roster, trace.final_zone) is .Some(def_id) {
+                            match card {
+                                .YellowCard => {
+                                    let _ = away_roster.apply_yellow_card(def_id)
+                                    weights_dirty = true
+                                }
+                                .DirectRed => {
+                                    let _ = away_roster.apply_red_card(def_id)
+                                    weights_dirty = true
+                                }
+                                .NoCard => {}
+                            }
+                        }
+                    }
+                    if injured is .Some(victim_id) {
+                        if home_roster.apply_injury(victim_id) {
+                            home_injuries.push(victim_id)
+                            weights_dirty = true
+                        }
+                    }
+                }
+                .DeadBall => {}
             }
         } else {
-            if roll < away_bonus {
-                away_xg_milli += 105
-                if rng.below(1000) < 105 {
+            let trace = simulate_possession(
+                away_weights,
+                home_weights,
+                away_roster.profile(),
+                home_roster.profile(),
+                gk_rating_for(home_roster),
+                away_roster.outfield_slots(),
+                mut rng,
+            )
+            away_zone_poss[trace.final_zone.index()] += 1
+            match trace.outcome {
+                .Goal { xg_milli, .. } => {
                     away_goals += 1
+                    away_xg += xg_milli
                 }
+                .SavedOrMissed { xg_milli, .. } => {
+                    away_xg += xg_milli
+                }
+                .Turnover { at_zone } => {
+                    let r: u8 = at_zone.row
+                    away_to_row[r.to_u64()] += 1
+                }
+                .FoulStoppage { card, injured } => {
+                    if card != .NoCard {
+                        if nearest_defender_in_zone(home_roster, trace.final_zone) is .Some(def_id) {
+                            match card {
+                                .YellowCard => {
+                                    let _ = home_roster.apply_yellow_card(def_id)
+                                    weights_dirty = true
+                                }
+                                .DirectRed => {
+                                    let _ = home_roster.apply_red_card(def_id)
+                                    weights_dirty = true
+                                }
+                                .NoCard => {}
+                            }
+                        }
+                    }
+                    if injured is .Some(victim_id) {
+                        if away_roster.apply_injury(victim_id) {
+                            away_injuries.push(victim_id)
+                            weights_dirty = true
+                        }
+                    }
+                }
+                .DeadBall => {}
             }
+        }
+
+        // Fixed-point stamina drain per possession.
+        home_drain += drain_milli_per_possession(home_roster.profile())
+        if home_drain >= 1_000 {
+            let drop = (home_drain / 1_000).to_u8()
+            home_drain %= 1_000
+            home_roster.drain_on_pitch_stamina(drop)
+            weights_dirty = true
+        }
+        away_drain += drain_milli_per_possession(away_roster.profile())
+        if away_drain >= 1_000 {
+            let drop = (away_drain / 1_000).to_u8()
+            away_drain %= 1_000
+            away_roster.drain_on_pitch_stamina(drop)
+            weights_dirty = true
+        }
+
+        // Evaluate declarative touchline triggers for both clubs.
+        let minute = sim.domain.MatchMinute(cur_minute)
+        let home_diff: i8 = home_goals.to_i8() - away_goals.to_i8()
+        let away_diff: i8 = -home_diff
+        let h_fired = sim.tactics.evaluate_triggers(mut home_roster, minute, home_diff, away_roster.red_card_count())
+        let a_fired = sim.tactics.evaluate_triggers(mut away_roster, minute, away_diff, home_roster.red_card_count())
+        if h_fired > 0 || a_fired > 0 {
+            home_triggers += h_fired
+            away_triggers += a_fired
+            weights_dirty = true
+        }
+
+        if weights_dirty {
+            home_weights = project_zone_weights(home_roster, home_cohesion)
+            away_weights = project_zone_weights(away_roster, away_cohesion)
         }
     }
 
-    let home_fired = home_plan.rules_slice().len().to_u8()
-    let away_fired = away_plan.rules_slice().len().to_u8()
+    let end_minute: u8 = start_minute + 45
+    if end_minute > last_minute {
+        let delta = end_minute - last_minute
+        home_roster.add_on_pitch_minutes(delta)
+        away_roster.add_on_pitch_minutes(delta)
+    }
 
-    MatchSummary {
-        fixture_id,
+    HalfOutcome {
         home_goals,
         away_goals,
-        home_xg_milli,
-        away_xg_milli,
-        possessions_played: possessions.to_u16(),
-        home_triggers_fired: home_fired,
-        away_triggers_fired: away_fired,
+        home_xg_milli: home_xg,
+        away_xg_milli: away_xg,
+        possessions: half_poss.to_u16(),
+        home_triggers_fired: home_triggers,
+        away_triggers_fired: away_triggers,
+        home_drain_accum: home_drain,
+        away_drain_accum: away_drain,
+        home_zone_poss,
+        away_zone_poss,
+        home_turnovers_by_row: home_to_row,
+        away_turnovers_by_row: away_to_row,
     }
+}
+
+/// Runs the first 45 minutes of a fixture and emits `HalfTimeTelemetry` alongside live Minute-45
+/// rosters so a manager agent may optionally submit a `VerifiedHalfTimePlan`.
+pub fn simulate_first_half(
+    fixture_id: sim.domain.FixtureId,
+    home_squad: [sim.domain.Player],
+    home_plan: sim.tactics.VerifiedMatchPlan,
+    home_cohesion: sim.domain.Percentage,
+    away_squad: [sim.domain.Player],
+    away_plan: sim.tactics.VerifiedMatchPlan,
+    away_cohesion: sim.domain.Percentage,
+    mut rng: std.rand.Rng,
+) -> FirstHalfState {
+    let home_roster = sim.tactics.ActiveMatchRoster.from_plan(home_squad, home_plan)
+    let away_roster = sim.tactics.ActiveMatchRoster.from_plan(away_squad, away_plan)
+    let home_injuries: Vec<sim.domain.PlayerId> = []
+    let away_injuries: Vec<sim.domain.PlayerId> = []
+
+    let half = run_half(
+        mut home_roster,
+        mut away_roster,
+        home_cohesion,
+        away_cohesion,
+        0,
+        0,
+        0,
+        0,
+        0,
+        mut home_injuries,
+        mut away_injuries,
+        mut rng,
+    )
+
+    let telemetry = HalfTimeTelemetry {
+        fixture_id,
+        home_goals: half.home_goals,
+        away_goals: half.away_goals,
+        home_xg_milli: half.home_xg_milli,
+        away_xg_milli: half.away_xg_milli,
+        home_zone_possessions: half.home_zone_poss,
+        away_zone_possessions: half.away_zone_poss,
+        home_turnovers_by_row: half.home_turnovers_by_row,
+        away_turnovers_by_row: half.away_turnovers_by_row,
+        home_players: clone_players_snapshot(home_roster),
+        away_players: clone_players_snapshot(away_roster),
+    }
+
+    FirstHalfState {
+        telemetry: move telemetry,
+        fixture_id,
+        home_roster: move home_roster,
+        away_roster: move away_roster,
+        home_cohesion,
+        away_cohesion,
+        home_goals: half.home_goals,
+        away_goals: half.away_goals,
+        home_xg_milli: half.home_xg_milli,
+        away_xg_milli: half.away_xg_milli,
+        possessions_played: half.possessions,
+        home_triggers_fired: half.home_triggers_fired,
+        away_triggers_fired: half.away_triggers_fired,
+        home_drain_accum: half.home_drain_accum,
+        away_drain_accum: half.away_drain_accum,
+        home_injuries: move home_injuries,
+        away_injuries: move away_injuries,
+    }
+}
+
+/// Applies optional verified half-time revisions (consuming 0 in-play stoppage windows) and
+/// completes Minutes 46..=90, emitting a full `MatchReport`.
+pub fn simulate_second_half(
+    move state: FirstHalfState,
+    move home_ht: Option<VerifiedHalfTimePlan>,
+    move away_ht: Option<VerifiedHalfTimePlan>,
+    mut rng: std.rand.Rng,
+) -> MatchReport {
+    let home_roster = state.home_roster
+    let away_roster = state.away_roster
+    let home_injuries = state.home_injuries
+    let away_injuries = state.away_injuries
+
+    apply_verified_ht(mut home_roster, home_ht)
+    apply_verified_ht(mut away_roster, away_ht)
+
+    let half2 = run_half(
+        mut home_roster,
+        mut away_roster,
+        state.home_cohesion,
+        state.away_cohesion,
+        45,
+        state.home_goals,
+        state.away_goals,
+        state.home_drain_accum,
+        state.away_drain_accum,
+        mut home_injuries,
+        mut away_injuries,
+        mut rng,
+    )
+
+    let summary = MatchSummary {
+        fixture_id: state.fixture_id,
+        home_goals: half2.home_goals,
+        away_goals: half2.away_goals,
+        home_xg_milli: state.home_xg_milli + half2.home_xg_milli,
+        away_xg_milli: state.away_xg_milli + half2.away_xg_milli,
+        possessions_played: state.possessions_played + half2.possessions,
+        home_triggers_fired: state.home_triggers_fired + half2.home_triggers_fired,
+        away_triggers_fired: state.away_triggers_fired + half2.away_triggers_fired,
+    }
+
+    MatchReport {
+        summary,
+        home_players: clone_players_snapshot(home_roster),
+        away_players: clone_players_snapshot(away_roster),
+        home_trigger_trace: clone_trace_snapshot(home_roster),
+        away_trigger_trace: clone_trace_snapshot(away_roster),
+        home_injuries: move home_injuries,
+        away_injuries: move away_injuries,
+    }
+}
+
+/// Pure, deterministic full 90-minute match simulation entry point (declarative triggers only).
+/// Accepts only `VerifiedMatchPlan` proofs so illegal lineups or invalid subs are impossible.
+pub fn simulate_fixture(
+    fixture_id: sim.domain.FixtureId,
+    home_squad: [sim.domain.Player],
+    home_plan: sim.tactics.VerifiedMatchPlan,
+    home_cohesion: sim.domain.Percentage,
+    away_squad: [sim.domain.Player],
+    away_plan: sim.tactics.VerifiedMatchPlan,
+    away_cohesion: sim.domain.Percentage,
+    mut rng: std.rand.Rng,
+) -> MatchReport {
+    let ht_state = simulate_first_half(
+        fixture_id,
+        home_squad,
+        home_plan,
+        home_cohesion,
+        away_squad,
+        away_plan,
+        away_cohesion,
+        mut rng,
+    )
+    simulate_second_half(move ht_state, .None, .None, mut rng)
 }
