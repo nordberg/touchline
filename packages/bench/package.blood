@@ -1,0 +1,12 @@
+/// Application service layer: 100-season CRN benchmark campaign orchestration and narrow
+/// consumer-declared capability ports (`ManagerAgent`, `TelemetrySink`).
+/// Keeps `caps: []` so orchestration logic stays hermetic and deterministic under test layers.
+Package {
+    name: "bench"
+    src: "src"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "sim", caps: [] },
+    ]
+}

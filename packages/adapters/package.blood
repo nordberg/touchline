@@ -1,0 +1,12 @@
+/// Boundary adapters: wire DTO decoding/encoding, LLM HTTP client translation, dataset loaders,
+/// heuristic baseline agent layers, and terminal/JSONL telemetry sinks.
+Package {
+    name: "adapters"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Env, .Stdio, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Env, .Stdio, .Random, .Scheduler]
+    deps: [
+        Dep { name: "sim", caps: [] },
+        Dep { name: "bench", caps: [] },
+    ]
+}

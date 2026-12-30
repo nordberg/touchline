@@ -1,0 +1,9 @@
+/// Pure functional core: football domain types, boundary parsers, spatial match engine,
+/// and season state machine. Declares zero host capabilities (`caps: []`) so the compiler
+/// rejects any I/O, clock, network, environment, or OS-entropy access inside the core.
+Package {
+    name: "sim"
+    src: "src"
+    caps: []
+    test_caps: []
+}

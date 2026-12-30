@@ -1,0 +1,231 @@
+namespace sim.domain
+
+/// Branded club identifier; prevents mixing club, player, and fixture indices.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ClubId {
+    pub raw: u16
+}
+
+/// Branded player identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PlayerId {
+    pub raw: u32
+}
+
+/// Branded fixture identifier within a season schedule.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FixtureId {
+    pub raw: u16
+}
+
+/// Master seed for a 100-season Common Random Numbers (CRN) benchmark campaign.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SeasonSeed {
+    pub raw: u64
+}
+
+/// Skill or attribute rating bounded to [1, 99].
+pub type Rating = u8 where self >= 1 && self <= 99
+
+/// Normalized percentage bounded to [0, 100] (used for stamina, morale, sharpness).
+pub type Percentage = u8 where self <= 100
+
+/// Match clock minute bounded to [0, 120] (regulation + stoppage/extra bounds).
+pub type MatchMinute = u8 where self <= 120
+
+/// Longitudinal pitch band: 0 = Defensive Third, 1 = Mid-Block, 2 = Progression Third, 3 = Attacking Box.
+pub type PitchRow = u8 where self < 4
+
+/// Lateral pitch channel: 0 = Left Wing, 1 = Left Half-Space, 2 = Center, 3 = Right Half-Space, 4 = Right Wing.
+pub type PitchChannel = u8 where self < 5
+
+/// Discrete cell on the 4x5 spatial pitch grid (20 zones total).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PitchZone {
+    pub row: PitchRow
+    pub channel: PitchChannel
+}
+
+/// Linear index in 0..20 for flat array lookups in transition tables.
+pub fn PitchZone.index(z: PitchZone) -> u64 {
+    let r: u8 = z.row
+    let c: u8 = z.channel
+    r.to_u64() * 5 + c.to_u64()
+}
+
+/// Mutually exclusive player selection availability (eliminates conflicting injured/suspended booleans).
+@derive(Copy, Eq, Show)
+pub enum Availability {
+    Available
+    Injured { weeks_remaining: u8 }
+    Suspended { matches_remaining: u8 }
+}
+
+/// Tactical role assigned to an outfield player in a match plan.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum OutfieldRole {
+    CenterBack
+    FullBack
+    WingBack
+    HoldingMid
+    BoxToBox
+    Playmaker
+    Winger
+    InsideForward
+    Striker
+}
+
+/// Authoritative player record owned by a club squad.
+@derive(Copy, Eq, Show)
+pub struct Player {
+    pub id: PlayerId
+    pub is_goalkeeper: bool
+    pub defending: Rating
+    pub passing: Rating
+    pub finishing: Rating
+    pub pressing: Rating
+    pub pace: Rating
+    pub goalkeeping: Rating
+    pub stamina: Percentage
+    pub morale: Percentage
+    pub availability: Availability
+}
+
+/// Outfield assignment pairing an eligible player with a spatial home zone and tactical role.
+@derive(Copy, Eq, Show)
+pub struct OutfieldSlot {
+    pub player_id: PlayerId
+    pub zone: PitchZone
+    pub role: OutfieldRole
+}
+
+/// Unvalidated lineup request crossing from an external boundary (LLM JSON, CLI, or TUI).
+pub struct RawLineupDraft {
+    pub goalkeeper: PlayerId
+    pub outfield: Vec<OutfieldSlot>
+    pub bench: Vec<PlayerId>
+}
+
+/// Typed domain parse errors when turning a raw lineup draft into a VerifiedLineup.
+@derive(Copy, Eq, Show)
+pub enum LineupParseError {
+    WrongOutfieldCount { got: u64 }
+    BenchTooLarge { got: u64 }
+    UnknownPlayer { player_id: PlayerId }
+    PlayerUnavailable { player_id: PlayerId }
+    DuplicatePlayer { player_id: PlayerId }
+    GoalkeeperRoleMismatch { player_id: PlayerId }
+}
+
+/// Proof-carrying matchday squad sheet.
+/// Private fields seal construction, updates, and patterns to `(sim, sim.domain)`, guaranteeing:
+/// 1. `gk` is an available goalkeeper in the club's squad.
+/// 2. `outfield` holds exactly 10 distinct, available squad players.
+/// 3. `bench` holds up to 9 distinct, available squad players disjoint from the starting XI.
+pub struct VerifiedLineup {
+    priv gk: PlayerId
+    priv outfield: [OutfieldSlot; 10]
+    priv bench: Vec<PlayerId>
+}
+
+/// Read-only access to the verified starting goalkeeper.
+pub fn VerifiedLineup.goalkeeper(lineup: VerifiedLineup) -> PlayerId {
+    lineup.gk
+}
+
+/// Read-only slice view of the 10 verified outfield starters.
+pub fn VerifiedLineup.outfield_slots(lineup: VerifiedLineup) -> [OutfieldSlot] {
+    lineup.outfield
+}
+
+/// Read-only slice view of verified bench players eligible to enter via touchline triggers.
+pub fn VerifiedLineup.bench_ids(lineup: VerifiedLineup) -> [PlayerId] {
+    lineup.bench
+}
+
+/// Checks whether a player ID sits on the verified bench without cloning.
+pub fn VerifiedLineup.is_on_bench(lineup: VerifiedLineup, target: PlayerId) -> bool {
+    for id in lineup.bench {
+        if id == target { return true }
+    }
+    false
+}
+
+/// Checks whether a player ID starts on the pitch (GK or outfield).
+pub fn VerifiedLineup.is_starter(lineup: VerifiedLineup, target: PlayerId) -> bool {
+    if lineup.gk == target { return true }
+    for slot in lineup.outfield {
+        if slot.player_id == target { return true }
+    }
+    false
+}
+
+priv fn find_squad_player(squad: [Player], id: PlayerId) -> Player fails { LineupParseError } {
+    for p in squad {
+        if p.id == id { return p }
+    }
+    fail LineupParseError.UnknownPlayer { player_id: id }
+}
+
+priv fn ensure_available(p: Player) fails { LineupParseError } {
+    if !(p.availability is .Available) {
+        fail LineupParseError.PlayerUnavailable { player_id: p.id }
+    }
+}
+
+/// Parses an untrusted lineup draft against the club's authoritative squad list into a
+/// `VerifiedLineup`. Downstream match and trigger engines never re-validate roster legality.
+pub fn parse_lineup(squad: [Player], draft: RawLineupDraft) -> VerifiedLineup fails { LineupParseError } {
+    if draft.outfield.len() != 10 {
+        fail LineupParseError.WrongOutfieldCount { got: draft.outfield.len() }
+    }
+    if draft.bench.len() > 9 {
+        fail LineupParseError.BenchTooLarge { got: draft.bench.len() }
+    }
+
+    let seen = Set.new<PlayerId>()
+    let gk_player = find_squad_player(squad, draft.goalkeeper)?
+    ensure_available(gk_player)?
+    if !gk_player.is_goalkeeper {
+        fail LineupParseError.GoalkeeperRoleMismatch { player_id: draft.goalkeeper }
+    }
+    let _ = seen.insert(draft.goalkeeper)
+
+    for i in 0..10 {
+        let slot = draft.outfield[i]
+        if !seen.insert(slot.player_id) {
+            fail LineupParseError.DuplicatePlayer { player_id: slot.player_id }
+        }
+        let p = find_squad_player(squad, slot.player_id)?
+        ensure_available(p)?
+    }
+
+    let verified_bench = Vec.with_capacity<PlayerId>(draft.bench.len())
+    for b_id in draft.bench {
+        if !seen.insert(b_id) {
+            fail LineupParseError.DuplicatePlayer { player_id: b_id }
+        }
+        let p = find_squad_player(squad, b_id)?
+        ensure_available(p)?
+        verified_bench.push(b_id)
+    }
+
+    let slots: [OutfieldSlot; 10] = [
+        draft.outfield[0],
+        draft.outfield[1],
+        draft.outfield[2],
+        draft.outfield[3],
+        draft.outfield[4],
+        draft.outfield[5],
+        draft.outfield[6],
+        draft.outfield[7],
+        draft.outfield[8],
+        draft.outfield[9],
+    ]
+
+    VerifiedLineup {
+        gk: draft.goalkeeper,
+        outfield: slots,
+        bench: move verified_bench,
+    }
+}

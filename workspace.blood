@@ -1,0 +1,11 @@
+/// Touchline workspace: European football simulator and 100-season LLM benchmark.
+/// Pins the Blood compiler version for hermetic builds and deterministic checks.
+Workspace {
+    toolchain: "0.0.28"
+    members: [
+        "packages/sim",
+        "packages/bench",
+        "packages/adapters",
+        "packages/touchline",
+    ]
+}

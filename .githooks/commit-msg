@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+msg_file="$1"
+
+if ! grep -Eq '^Co-Authored-By: [^<>]+ <[^<>@]+@[^<>@]+>$' "$msg_file"; then
+    printf '%s\n' "commit-msg rejected: missing mandatory model attribution trailer." >&2
+    printf '%s\n' "Every commit must include a trailing line naming the authoring model, e.g.:" >&2
+    printf '%s\n' "  Co-Authored-By: Gemini 4 Carbon <noreply@google.com>" >&2
+    exit 1
+fi

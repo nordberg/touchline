@@ -1,0 +1,116 @@
+namespace bench.campaign
+
+priv fn build_test_squad() -> Vec<sim.domain.Player> {
+    let squad = Vec.with_capacity<sim.domain.Player>(15)
+    squad.push(sim.domain.Player {
+        id: sim.domain.PlayerId { raw: 1 },
+        is_goalkeeper: true,
+        defending: 70,
+        passing: 70,
+        finishing: 40,
+        pressing: 60,
+        pace: 65,
+        goalkeeping: 82,
+        stamina: 95,
+        morale: 80,
+        availability: .Available,
+    })
+    for id in 2u32..=15u32 {
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: id },
+            is_goalkeeper: false,
+            defending: 76,
+            passing: 78,
+            finishing: 77,
+            pressing: 80,
+            pace: 79,
+            goalkeeping: 20,
+            stamina: 90,
+            morale: 80,
+            availability: .Available,
+        })
+    }
+    squad
+}
+
+priv fn build_default_plan(squad: [sim.domain.Player]) -> sim.tactics.VerifiedMatchPlan fails { sim.tactics.MatchPlanParseError } {
+    let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    let zone = sim.domain.PitchZone { row: 2, channel: 2 }
+    for i in 1u64..=10u64 {
+        outfield.push(sim.domain.OutfieldSlot {
+            player_id: squad[i].id,
+            zone,
+            role: .BoxToBox,
+        })
+    }
+    let bench: Vec<sim.domain.PlayerId> = [squad[11].id, squad[12].id]
+    let rule = sim.tactics.TouchlineRule {
+        condition: sim.tactics.TriggerCondition {
+            from_minute: 60,
+            to_minute: 90,
+            score: .Trailing,
+        },
+        action: .Substitute {
+            off_starter: squad[10].id,
+            on_bench: squad[11].id,
+            zone,
+            role: .Striker,
+        },
+    }
+    sim.tactics.parse_match_plan(
+        squad,
+        sim.tactics.RawMatchPlanDraft {
+            lineup: sim.domain.RawLineupDraft {
+                goalkeeper: squad[0].id,
+                outfield: move outfield,
+                bench: move bench,
+            },
+            profile: sim.tactics.TacticalProfile {
+                press: .HighPress,
+                progression: .VerticalCounter,
+                focus: .HalfSpaces,
+            },
+            rules: [rule],
+        },
+    )?
+}
+
+priv layer StubHighPressAgent: bench.ports.ManagerAgent {
+    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+        build_default_plan(ctx.squad) catch {
+            e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+        }
+    }
+}
+
+priv layer NullTelemetry: bench.ports.TelemetrySink {
+    fn emit_trial(_event: bench.ports.TrialWideEvent) {}
+}
+
+test "run_smoke_campaign produces identical 100-trial quantiles across repeated CRN runs" {
+    let squad = build_test_squad()
+    let rival_plan = build_default_plan(squad)?
+    let rival_plan_2 = build_default_plan(squad)?
+    let cfg_a = CampaignConfig {
+        model_id: "stub-v1",
+        tier: .TitleContender,
+        master_seed: sim.domain.SeasonSeed { raw: 42 },
+        trial_count: 100,
+    }
+    let cfg_b = CampaignConfig {
+        model_id: "stub-v1",
+        tier: .TitleContender,
+        master_seed: sim.domain.SeasonSeed { raw: 42 },
+        trial_count: 100,
+    }
+
+    provide { StubHighPressAgent, NullTelemetry } {
+        let sum_a = run_smoke_campaign(cfg_a, squad, rival_plan)
+        let sum_b = run_smoke_campaign(cfg_b, squad, rival_plan_2)
+        assert sum_a == sum_b
+        assert sum_a.trials_completed == 100
+        assert sum_a.total_schema_rejections == 0
+        assert sum_a.p10_points <= sum_a.p50_points
+        assert sum_a.p50_points <= sum_a.p90_points
+    }
+}

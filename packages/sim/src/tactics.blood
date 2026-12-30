@@ -1,0 +1,156 @@
+namespace sim.tactics
+
+/// Maximum number of declarative touchline rules an agent may submit per match plan.
+pub const MAX_TOUCHLINE_RULES: u64 = 8
+
+/// Defensive block height and pressing commitment (replaces boolean high_press / low_block flags).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PressRegime {
+    LowBlock
+    MidBlock
+    HighPress
+    CounterPress
+}
+
+/// Ball progression tempo and risk appetite.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProgressionStyle {
+    PatientPossession
+    BalancedBuild
+    VerticalCounter
+    DirectChannel
+}
+
+/// Lateral attacking focus across the 5 pitch channels.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChannelFocus {
+    LeftOverload
+    HalfSpaces
+    CentralThrough
+    RightOverload
+    BalancedWidth
+}
+
+/// Cohesive tactical instructions controlling zone weights and duel modifiers.
+@derive(Copy, Eq, Show)
+pub struct TacticalProfile {
+    pub press: PressRegime
+    pub progression: ProgressionStyle
+    pub focus: ChannelFocus
+}
+
+/// Score differential condition relative to the managed club.
+@derive(Copy, Eq, Show)
+pub enum ScoreCondition {
+    AnyScore
+    Trailing
+    Level
+    Leading
+    TrailingByAtLeast { goals: u8 }
+}
+
+/// Declarative predicate evaluated deterministically at possession boundaries.
+@derive(Copy, Eq, Show)
+pub struct TriggerCondition {
+    pub from_minute: sim.domain.MatchMinute
+    pub to_minute: sim.domain.MatchMinute
+    pub score: ScoreCondition
+}
+
+/// Touchline action executed at most once when its trigger condition holds.
+@derive(Copy, Eq, Show)
+pub enum TouchlineAction {
+    ShiftTactics { next_profile: TacticalProfile }
+    Substitute {
+        off_starter: sim.domain.PlayerId
+        on_bench: sim.domain.PlayerId
+        zone: sim.domain.PitchZone
+        role: sim.domain.OutfieldRole
+    }
+}
+
+/// Single declarative rule pairing a match-state predicate with an action.
+@derive(Copy, Eq, Show)
+pub struct TouchlineRule {
+    pub condition: TriggerCondition
+    pub action: TouchlineAction
+}
+
+/// Untrusted pre-match submission from an LLM, baseline policy, or human TUI player.
+pub struct RawMatchPlanDraft {
+    pub lineup: sim.domain.RawLineupDraft
+    pub profile: TacticalProfile
+    pub rules: Vec<TouchlineRule>
+}
+
+/// Typed errors when parsing a match plan against the squad.
+@derive(Copy, Eq, Show)
+pub enum MatchPlanParseError {
+    InvalidLineup { cause: sim.domain.LineupParseError }
+    TooManyRules { count: u64 }
+    InvertedMinuteWindow { from_min: u8, to_min: u8 }
+    TooManyPlannedSubstitutions { count: u64 }
+    SubOffNotStarter { player_id: sim.domain.PlayerId }
+    SubOnNotBench { player_id: sim.domain.PlayerId }
+}
+
+/// Proof-carrying pre-match plan ready for the match engine (private fields seal construction to `sim.tactics`).
+pub struct VerifiedMatchPlan {
+    priv lineup: sim.domain.VerifiedLineup
+    priv profile: TacticalProfile
+    priv rules: Vec<TouchlineRule>
+}
+
+/// Read-only view of the verified starting lineup and bench.
+pub fn VerifiedMatchPlan.lineup_view(plan: VerifiedMatchPlan) -> view sim.domain.VerifiedLineup {
+    plan.lineup
+}
+
+/// Initial tactical profile at kick-off.
+pub fn VerifiedMatchPlan.initial_profile(plan: VerifiedMatchPlan) -> TacticalProfile {
+    plan.profile
+}
+
+/// Read-only slice of bounded, pre-verified touchline rules.
+pub fn VerifiedMatchPlan.rules_slice(plan: VerifiedMatchPlan) -> [TouchlineRule] {
+    plan.rules
+}
+
+/// Parses an untrusted `RawMatchPlanDraft` into a `VerifiedMatchPlan`, enforcing rule bounds,
+/// valid minute windows, 5-substitution FIFA cap, and starter/bench membership of all planned subs.
+pub fn parse_match_plan(squad: [sim.domain.Player], move draft: RawMatchPlanDraft) -> VerifiedMatchPlan fails { MatchPlanParseError } {
+    if draft.rules.len() > MAX_TOUCHLINE_RULES {
+        fail MatchPlanParseError.TooManyRules { count: draft.rules.len() }
+    }
+
+    let lineup = sim.domain.parse_lineup(squad, draft.lineup) catch {
+        e => fail MatchPlanParseError.InvalidLineup { cause: e }
+    }
+
+    let sub_count: u64 = 0
+    for rule in draft.rules {
+        let from_raw: u8 = rule.condition.from_minute
+        let to_raw: u8 = rule.condition.to_minute
+        if from_raw > to_raw {
+            fail MatchPlanParseError.InvertedMinuteWindow { from_min: from_raw, to_min: to_raw }
+        }
+        if rule.action is .Substitute { off_starter, on_bench, .. } {
+            sub_count += 1
+            if sub_count > 5 {
+                fail MatchPlanParseError.TooManyPlannedSubstitutions { count: sub_count }
+            }
+            if !lineup.is_starter(off_starter) || lineup.goalkeeper() == off_starter {
+                fail MatchPlanParseError.SubOffNotStarter { player_id: off_starter }
+            }
+            if !lineup.is_on_bench(on_bench) {
+                fail MatchPlanParseError.SubOnNotBench { player_id: on_bench }
+            }
+        }
+    }
+
+    VerifiedMatchPlan {
+        lineup: move lineup,
+        profile: draft.profile,
+        rules: move draft.rules,
+    }
+}

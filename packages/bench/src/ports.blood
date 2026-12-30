@@ -1,0 +1,56 @@
+namespace bench.ports
+
+/// Standardized club difficulty tiers used in the 100-season single-LLM benchmark.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ScenarioTier {
+    TitleContender
+    MidTablePush
+    RelegationCrisis
+}
+
+/// Pre-match observation snapshot presented to the benchmarked manager agent.
+pub struct MatchContext {
+    pub trial_index: u32
+    pub fixture_id: sim.domain.FixtureId
+    pub managed_club: sim.domain.ClubId
+    pub opponent_club: sim.domain.ClubId
+    pub is_home: bool
+    pub squad: Vec<sim.domain.Player>
+    pub opponent_last_press: sim.tactics.PressRegime
+}
+
+/// Expected failure algebra for external agent calls (network timeout, wire decode, or domain parse rejection).
+@derive(Eq, Show)
+pub enum AgentError {
+    TransportTimeout { elapsed_ms: u64 }
+    MalformedPayload { detail: str }
+    InvalidMatchPlan { cause: sim.tactics.MatchPlanParseError }
+}
+
+/// Canonical wide-event telemetry record emitted once per completed season trial.
+/// Carries high-cardinality structured attributes for statistical aggregation and tail diagnostics.
+@derive(Eq, Show)
+pub struct TrialWideEvent {
+    pub model_id: str
+    pub tier: ScenarioTier
+    pub master_seed: u64
+    pub trial_index: u32
+    pub points: u16
+    pub goal_difference: i32
+    pub xg_for_milli: u32
+    pub xg_against_milli: u32
+    pub triggers_fired: u32
+    pub schema_rejections: u32
+    pub elapsed_micros: u64
+}
+
+/// Narrow consumer-declared port for the single managed club's decision maker
+/// (wired to an LLM HTTP layer in benchmark runs, a baseline heuristic in calibration, or TUI input in play mode).
+pub service ManagerAgent {
+    fn submit_match_plan(ctx: MatchContext) -> sim.tactics.VerifiedMatchPlan fails { AgentError };
+}
+
+/// Narrow port for emitting canonical wide events without scattering log lines across business logic.
+pub service TelemetrySink {
+    fn emit_trial(event: TrialWideEvent);
+}

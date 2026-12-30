@@ -1,0 +1,97 @@
+namespace sim.domain
+
+priv fn sample_player(raw_id: u32, is_gk: bool, avail: Availability) -> Player {
+    Player {
+        id: PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        defending: 75,
+        passing: 75,
+        finishing: 75,
+        pressing: 75,
+        pace: 75,
+        goalkeeping: if is_gk { 80 } else { 20 },
+        stamina: 90,
+        morale: 80,
+        availability: avail,
+    }
+}
+
+priv fn sample_squad() -> Vec<Player> {
+    let squad = Vec.with_capacity<Player>(16)
+    squad.push(sample_player(1, true, .Available))
+    for id in 2u32..=15u32 {
+        squad.push(sample_player(id, false, .Available))
+    }
+    squad.push(sample_player(16, false, .Injured { weeks_remaining: 3 }))
+    squad
+}
+
+priv fn valid_draft() -> RawLineupDraft {
+    let outfield = Vec.with_capacity<OutfieldSlot>(10)
+    let zone = PitchZone { row: 1, channel: 2 }
+    for id in 2u32..=11u32 {
+        outfield.push(OutfieldSlot {
+            player_id: PlayerId { raw: id },
+            zone,
+            role: .BoxToBox,
+        })
+    }
+    let bench: Vec<PlayerId> = [
+        PlayerId { raw: 12 },
+        PlayerId { raw: 13 },
+        PlayerId { raw: 14 },
+    ]
+    RawLineupDraft {
+        goalkeeper: PlayerId { raw: 1 },
+        outfield: move outfield,
+        bench: move bench,
+    }
+}
+
+test "parse_lineup accepts 1 eligible GK, 10 distinct outfielders, and disjoint bench" {
+    let squad = sample_squad()
+    let verified = parse_lineup(squad, valid_draft())?
+    assert verified.goalkeeper() == PlayerId { raw: 1 }
+    assert verified.outfield_slots().len() == 10
+    assert verified.is_on_bench(PlayerId { raw: 12 })
+    assert !verified.is_on_bench(PlayerId { raw: 2 })
+}
+
+test "parse_lineup rejects duplicate player across starters and bench" {
+    let squad = sample_squad()
+    let draft = valid_draft()
+    draft.bench.push(PlayerId { raw: 5 })
+    let res = try parse_lineup(squad, draft)
+    assert res is .Err(LineupParseError.DuplicatePlayer { player_id: PlayerId { raw: 5 } })
+}
+
+test "parse_lineup rejects injured squad member" {
+    let squad = sample_squad()
+    let draft = valid_draft()
+    draft.bench.push(PlayerId { raw: 16 })
+    let res = try parse_lineup(squad, draft)
+    assert res is .Err(LineupParseError.PlayerUnavailable { player_id: PlayerId { raw: 16 } })
+}
+
+test "CRN fixture RNG stream is deterministic and isolated by fixture id" (seed: u64, mut tape: std.Tape) {
+    let master = SeasonSeed { raw: seed ^ tape.pick(10_000) }
+    let trial = tape.pick(100).to_u32()
+    let r1_a = sim.match_engine.derive_fixture_rng(master, trial, FixtureId { raw: 1 })
+    let r1_b = sim.match_engine.derive_fixture_rng(master, trial, FixtureId { raw: 1 })
+    let r2 = sim.match_engine.derive_fixture_rng(master, trial, FixtureId { raw: 2 })
+    assert r1_a.next() == r1_b.next()
+    assert r1_a.next() != r2.next()
+}
+
+test "standing row points and goal difference derive consistently from W-D-L facts" (seed: u64, mut tape: std.Tape) {
+    let row = sim.season.StandingRow.zero(ClubId { raw: 1 })
+    let matches = tape.pick(38)
+    for _ in 0..matches {
+        let gf = tape.pick(6).to_u8()
+        let ga = tape.pick(6).to_u8()
+        row = row.record_result(gf, ga)
+    }
+    assert row.played().to_u64() == matches
+    assert row.points() == row.won.to_u16() * 3 + row.drawn.to_u16()
+    assert row.goal_difference() == row.goals_for.to_i32() - row.goals_against.to_i32()
+}

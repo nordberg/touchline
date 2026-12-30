@@ -1,0 +1,5 @@
+/bin/
+/out/
+/.blood/
+*.profdata
+.DS_Store

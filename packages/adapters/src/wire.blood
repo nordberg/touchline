@@ -1,0 +1,120 @@
+namespace adapters.wire
+
+/// Private JSON wire representation of an outfield slot returned by an external LLM agent.
+/// Never exported beyond the adapter boundary.
+@derive(std.Json)
+priv struct OutfieldSlotWire {
+    player_id: u32
+    row: u8
+    channel: u8
+    role: str
+}
+
+/// Private JSON wire representation of a match plan payload from an LLM response.
+@derive(std.Json)
+priv struct MatchPlanWire {
+    goalkeeper_id: u32
+    outfield: Vec<OutfieldSlotWire>
+    bench_ids: Vec<u32>
+    press: str
+    progression: str
+    focus: str
+}
+
+priv fn parse_press_wire(raw: str) -> sim.tactics.PressRegime fails { bench.ports.AgentError } {
+    match raw {
+        "low_block" => .LowBlock
+        "mid_block" => .MidBlock
+        "high_press" => .HighPress
+        "counter_press" => .CounterPress
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown press regime: $raw" }
+    }
+}
+
+priv fn parse_progression_wire(raw: str) -> sim.tactics.ProgressionStyle fails { bench.ports.AgentError } {
+    match raw {
+        "patient_possession" => .PatientPossession
+        "balanced_build" => .BalancedBuild
+        "vertical_counter" => .VerticalCounter
+        "direct_channel" => .DirectChannel
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown progression style: $raw" }
+    }
+}
+
+priv fn parse_focus_wire(raw: str) -> sim.tactics.ChannelFocus fails { bench.ports.AgentError } {
+    match raw {
+        "left_overload" => .LeftOverload
+        "half_spaces" => .HalfSpaces
+        "central_through" => .CentralThrough
+        "right_overload" => .RightOverload
+        "balanced_width" => .BalancedWidth
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown channel focus: $raw" }
+    }
+}
+
+priv fn parse_role_wire(raw: str) -> sim.domain.OutfieldRole fails { bench.ports.AgentError } {
+    match raw {
+        "center_back" => .CenterBack
+        "full_back" => .FullBack
+        "wing_back" => .WingBack
+        "holding_mid" => .HoldingMid
+        "box_to_box" => .BoxToBox
+        "playmaker" => .Playmaker
+        "winger" => .Winger
+        "inside_forward" => .InsideForward
+        "striker" => .Striker
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown outfield role: $raw" }
+    }
+}
+
+/// Boundary parser: decodes raw untrusted JSON bytes from an LLM response into a private wire DTO
+/// and immediately parses it into a refined `sim.tactics.VerifiedMatchPlan`.
+pub fn decode_and_parse_match_plan(
+    squad: [sim.domain.Player],
+    raw_json: str,
+) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    let dto = std.json.decode<MatchPlanWire>(raw_json) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid JSON syntax or shape" }
+    }
+
+    let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(dto.outfield.len())
+    for item in dto.outfield {
+        let .Some(row) = sim.domain.PitchRow.check(item.row) else {
+            fail bench.ports.AgentError.MalformedPayload { detail: "pitch row out of range 0..3" }
+        }
+        let .Some(channel) = sim.domain.PitchChannel.check(item.channel) else {
+            fail bench.ports.AgentError.MalformedPayload { detail: "pitch channel out of range 0..4" }
+        }
+        let role = parse_role_wire(item.role)?
+        slots.push(sim.domain.OutfieldSlot {
+            player_id: sim.domain.PlayerId { raw: item.player_id },
+            zone: sim.domain.PitchZone { row, channel },
+            role,
+        })
+    }
+
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(dto.bench_ids.len())
+    for id in dto.bench_ids {
+        bench.push(sim.domain.PlayerId { raw: id })
+    }
+
+    let profile = sim.tactics.TacticalProfile {
+        press: parse_press_wire(dto.press)?,
+        progression: parse_progression_wire(dto.progression)?,
+        focus: parse_focus_wire(dto.focus)?,
+    }
+
+    let draft = sim.tactics.RawMatchPlanDraft {
+        lineup: sim.domain.RawLineupDraft {
+            goalkeeper: sim.domain.PlayerId { raw: dto.goalkeeper_id },
+            outfield: move slots,
+            bench: move bench,
+        },
+        profile,
+        rules: [],
+    }
+
+    sim.tactics.parse_match_plan(squad, move draft) catch {
+        e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+    }
+}

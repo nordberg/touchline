@@ -1,0 +1,78 @@
+namespace adapters.wire
+
+priv fn test_squad() -> Vec<sim.domain.Player> {
+    let squad = Vec.with_capacity<sim.domain.Player>(14)
+    squad.push(sim.domain.Player {
+        id: sim.domain.PlayerId { raw: 1 },
+        is_goalkeeper: true,
+        defending: 70,
+        passing: 70,
+        finishing: 35,
+        pressing: 55,
+        pace: 62,
+        goalkeeping: 84,
+        stamina: 95,
+        morale: 82,
+        availability: .Available,
+    })
+    for id in 2u32..=14u32 {
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: id },
+            is_goalkeeper: false,
+            defending: 76,
+            passing: 78,
+            finishing: 75,
+            pressing: 79,
+            pace: 77,
+            goalkeeping: 18,
+            stamina: 90,
+            morale: 80,
+            availability: .Available,
+        })
+    }
+    squad
+}
+
+test "decode_and_parse_match_plan converts valid JSON wire payload into VerifiedMatchPlan" {
+    let payload = """
+    {
+      "goalkeeper_id": 1,
+      "outfield": [
+        {"player_id": 2, "row": 0, "channel": 0, "role": "full_back"},
+        {"player_id": 3, "row": 0, "channel": 1, "role": "center_back"},
+        {"player_id": 4, "row": 0, "channel": 3, "role": "center_back"},
+        {"player_id": 5, "row": 0, "channel": 4, "role": "full_back"},
+        {"player_id": 6, "row": 1, "channel": 2, "role": "holding_mid"},
+        {"player_id": 7, "row": 1, "channel": 1, "role": "box_to_box"},
+        {"player_id": 8, "row": 2, "channel": 3, "role": "playmaker"},
+        {"player_id": 9, "row": 2, "channel": 0, "role": "winger"},
+        {"player_id": 10, "row": 2, "channel": 4, "role": "inside_forward"},
+        {"player_id": 11, "row": 3, "channel": 2, "role": "striker"}
+      ],
+      "bench_ids": [12, 13],
+      "press": "high_press",
+      "progression": "vertical_counter",
+      "focus": "half_spaces"
+    }
+    """
+    let plan = decode_and_parse_match_plan(test_squad(), payload)?
+    assert plan.lineup_view().goalkeeper() == sim.domain.PlayerId { raw: 1 }
+    assert plan.initial_profile().press == .HighPress
+}
+
+test "decode_and_parse_match_plan rejects out-of-bounds pitch row at adapter boundary" {
+    let bad_row_payload = """
+    {
+      "goalkeeper_id": 1,
+      "outfield": [
+        {"player_id": 2, "row": 9, "channel": 0, "role": "full_back"}
+      ],
+      "bench_ids": [],
+      "press": "high_press",
+      "progression": "vertical_counter",
+      "focus": "half_spaces"
+    }
+    """
+    let res = try decode_and_parse_match_plan(test_squad(), bad_row_payload)
+    assert res is .Err(bench.ports.AgentError.MalformedPayload { .. })
+}

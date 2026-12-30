@@ -1,0 +1,89 @@
+namespace adapters.baseline
+
+/// Selects an adaptive counter-pressing or mid-block match plan deterministically from the
+/// available squad and opponent scouting snapshot. Used both as a local zero-API-cost baseline
+/// and as the template for the 19 rival clubs.
+pub fn select_heuristic_plan(
+    squad: [sim.domain.Player],
+    opponent_press: sim.tactics.PressRegime,
+) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    let gk_opt: Option<sim.domain.PlayerId> = .None
+    let starters = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(7)
+    let default_zone = sim.domain.PitchZone { row: 1, channel: 2 }
+
+    for p in squad {
+        if !(p.availability is .Available) { continue }
+        if p.is_goalkeeper && gk_opt.is_none() {
+            gk_opt = .Some(p.id)
+        } else if !p.is_goalkeeper && starters.len() < 10 {
+            starters.push(sim.domain.OutfieldSlot {
+                player_id: p.id,
+                zone: default_zone,
+                role: .BoxToBox,
+            })
+        } else if bench.len() < 7 {
+            bench.push(p.id)
+        }
+    }
+
+    let .Some(gk_id) = gk_opt else {
+        fail bench.ports.AgentError.MalformedPayload { detail: "no available goalkeeper in squad" }
+    }
+
+    let press: sim.tactics.PressRegime = match opponent_press {
+        .HighPress | .CounterPress => .MidBlock
+        .LowBlock | .MidBlock => .HighPress
+    }
+    let progression: sim.tactics.ProgressionStyle = match opponent_press {
+        .HighPress | .CounterPress => .VerticalCounter
+        .LowBlock | .MidBlock => .PatientPossession
+    }
+
+    let rules = Vec.with_capacity<sim.tactics.TouchlineRule>(1)
+    if starters.len() == 10 && bench.len() > 0 {
+        rules.push(sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition {
+                from_minute: 65,
+                to_minute: 90,
+                score: .Trailing,
+            },
+            action: .Substitute {
+                off_starter: starters[9].player_id,
+                on_bench: bench[0],
+                zone: sim.domain.PitchZone { row: 3, channel: 2 },
+                role: .Striker,
+            },
+        })
+    }
+
+    let draft = sim.tactics.RawMatchPlanDraft {
+        lineup: sim.domain.RawLineupDraft {
+            goalkeeper: gk_id,
+            outfield: move starters,
+            bench: move bench,
+        },
+        profile: sim.tactics.TacticalProfile {
+            press,
+            progression,
+            focus: .HalfSpaces,
+        },
+        rules: move rules,
+    }
+
+    sim.tactics.parse_match_plan(squad, move draft) catch {
+        e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+    }
+}
+
+/// Deterministic heuristic implementation of `ManagerAgent` requiring zero network calls.
+pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
+    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+        select_heuristic_plan(ctx.squad, ctx.opponent_last_press)?
+    }
+}
+
+/// Quiet telemetry sink used when summary-only CLI output is requested.
+pub layer SilentTelemetry: bench.ports.TelemetrySink {
+    fn emit_trial(_event: bench.ports.TrialWideEvent) {}
+}

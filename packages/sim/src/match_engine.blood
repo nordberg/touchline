@@ -1,0 +1,91 @@
+namespace sim.match_engine
+
+/// Immutable match simulation output using integer milli-xG (`1000 == 1.000 xG`) for bit-exact
+/// cross-platform determinism with zero floating-point rounding drift.
+@derive(Copy, Eq, Show)
+pub struct MatchSummary {
+    pub fixture_id: sim.domain.FixtureId
+    pub home_goals: u8
+    pub away_goals: u8
+    pub home_xg_milli: u32
+    pub away_xg_milli: u32
+    pub possessions_played: u16
+    pub home_triggers_fired: u8
+    pub away_triggers_fired: u8
+}
+
+/// Derives an isolated, reproducible PRNG stream for a specific `(seed, trial_index, fixture_id)`
+/// tuple so Common Random Numbers (CRN) remain aligned across models even when earlier agent
+/// choices consume different draws elsewhere in the season.
+@overflow(wrap)
+pub fn derive_fixture_rng(
+    seed: sim.domain.SeasonSeed,
+    trial_index: u32,
+    fixture_id: sim.domain.FixtureId,
+) -> std.rand.Rng {
+    let mixed_trial = trial_index.to_u64() * 0x9E37_79B9_7F4A_7C15u64
+    let mixed_fixture = fixture_id.raw.to_u64() * 0xBF58_476D_1CE4_E5B9u64
+    let combined = std.rand.splitmix_mix(seed.raw ^ mixed_trial ^ mixed_fixture)
+    std.rand.seeded(combined)
+}
+
+priv fn press_tempo_bonus(press: sim.tactics.PressRegime) -> u32 {
+    match press {
+        .LowBlock => 90u32
+        .MidBlock => 100u32
+        .HighPress => 112u32
+        .CounterPress => 116u32
+    }
+}
+
+/// Pure, deterministic match simulation entry point (skeleton spine for Phase 2 spatial Markov engine).
+/// Accepts only `VerifiedMatchPlan` proofs so illegal lineups or invalid subs are impossible.
+pub fn simulate_fixture(
+    fixture_id: sim.domain.FixtureId,
+    home_plan: sim.tactics.VerifiedMatchPlan,
+    away_plan: sim.tactics.VerifiedMatchPlan,
+    mut rng: std.rand.Rng,
+) -> MatchSummary {
+    let possessions: u64 = 130 + rng.below(31)
+    let home_bonus = press_tempo_bonus(home_plan.initial_profile().press)
+    let away_bonus = press_tempo_bonus(away_plan.initial_profile().press)
+
+    let home_goals: u8 = 0
+    let away_goals: u8 = 0
+    let home_xg_milli: u32 = 0
+    let away_xg_milli: u32 = 0
+
+    for p in 0..possessions {
+        let home_has_ball = p % 2 == 0
+        let roll = rng.below(1000).to_u32()
+        if home_has_ball {
+            if roll < home_bonus {
+                home_xg_milli += 115
+                if rng.below(1000) < 115 {
+                    home_goals += 1
+                }
+            }
+        } else {
+            if roll < away_bonus {
+                away_xg_milli += 105
+                if rng.below(1000) < 105 {
+                    away_goals += 1
+                }
+            }
+        }
+    }
+
+    let home_fired = home_plan.rules_slice().len().to_u8()
+    let away_fired = away_plan.rules_slice().len().to_u8()
+
+    MatchSummary {
+        fixture_id,
+        home_goals,
+        away_goals,
+        home_xg_milli,
+        away_xg_milli,
+        possessions_played: possessions.to_u16(),
+        home_triggers_fired: home_fired,
+        away_triggers_fired: away_fired,
+    }
+}

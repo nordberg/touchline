@@ -1,0 +1,101 @@
+namespace bench.campaign
+
+/// Configuration for a multi-trial Common Random Numbers (CRN) benchmark run.
+@derive(Eq, Show)
+pub struct CampaignConfig {
+    pub model_id: str
+    pub tier: bench.ports.ScenarioTier
+    pub master_seed: sim.domain.SeasonSeed
+    pub trial_count: u32 = 100
+}
+
+/// Aggregated distribution metrics across N paired-seed season trials.
+@derive(Copy, Eq, Show)
+pub struct CampaignSummary {
+    pub trials_completed: u32
+    pub p10_points: u16
+    pub p50_points: u16
+    pub p90_points: u16
+    pub total_triggers_fired: u32
+    pub total_schema_rejections: u32
+}
+
+priv fn percentile_u16(sorted: [u16], pct: u64) -> u16 {
+    if sorted.len() == 0 { return 0 }
+    let idx = ((sorted.len() - 1) * pct) / 100
+    sorted[idx]
+}
+
+/// Runs a paired-seed benchmark campaign against a single fixture-round vertical slice (expanded to
+/// 38-round full seasons in Phase 3 of the roadmap), recording one canonical wide event per trial.
+pub fn run_smoke_campaign(
+    cfg: CampaignConfig,
+    managed_squad: [sim.domain.Player],
+    rival_plan: sim.tactics.VerifiedMatchPlan,
+) -> CampaignSummary needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } {
+    let points_samples = Vec.with_capacity<u16>(cfg.trial_count.to_u64())
+    let total_triggers: u32 = 0
+    let total_rejections: u32 = 0
+
+    for t in 0u32..cfg.trial_count {
+        let fixture_id = sim.domain.FixtureId { raw: 1 }
+        let ctx = bench.ports.MatchContext {
+            trial_index: t,
+            fixture_id,
+            managed_club: sim.domain.ClubId { raw: 1 },
+            opponent_club: sim.domain.ClubId { raw: 2 },
+            is_home: true,
+            squad: managed_squad.to_vec(),
+            opponent_last_press: rival_plan.initial_profile().press,
+        }
+
+        let row = sim.season.StandingRow.zero(sim.domain.ClubId { raw: 1 })
+        let xg_for: u32 = 0
+        let xg_against: u32 = 0
+        let fired: u32 = 0
+        let rejections: u32 = 0
+
+        let plan_res = try bench.ports.ManagerAgent.submit_match_plan(ctx)
+        if plan_res is .Ok(plan) {
+            let rng = sim.match_engine.derive_fixture_rng(cfg.master_seed, t, fixture_id)
+            let summary = sim.match_engine.simulate_fixture(fixture_id, plan, rival_plan, mut rng)
+            row = row.record_result(summary.home_goals, summary.away_goals)
+            xg_for = summary.home_xg_milli
+            xg_against = summary.away_xg_milli
+            fired = summary.home_triggers_fired.to_u32()
+        } else {
+            // Invalid or timed-out plan incurs a 0-3 technical forfeit and increments rejection telemetry.
+            rejections += 1
+            row = row.record_result(0, 3)
+        }
+
+        let pts = row.points()
+        points_samples.push(pts)
+        total_triggers += fired
+        total_rejections += rejections
+
+        bench.ports.TelemetrySink.emit_trial(bench.ports.TrialWideEvent {
+            model_id: cfg.model_id.clone(),
+            tier: cfg.tier,
+            master_seed: cfg.master_seed.raw,
+            trial_index: t,
+            points: pts,
+            goal_difference: row.goal_difference(),
+            xg_for_milli: xg_for,
+            xg_against_milli: xg_against,
+            triggers_fired: fired,
+            schema_rejections: rejections,
+            elapsed_micros: 0,
+        })
+    }
+
+    points_samples.sort()
+    CampaignSummary {
+        trials_completed: points_samples.len().to_u32(),
+        p10_points: percentile_u16(points_samples, 10),
+        p50_points: percentile_u16(points_samples, 50),
+        p90_points: percentile_u16(points_samples, 90),
+        total_triggers_fired: total_triggers,
+        total_schema_rejections: total_rejections,
+    }
+}

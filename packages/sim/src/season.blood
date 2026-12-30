@@ -1,0 +1,64 @@
+namespace sim.season
+
+/// Explicit season lifecycle state machine (replaces ad-hoc transfer_open / season_over booleans).
+@derive(Copy, Eq, Show)
+pub enum SeasonPhase {
+    SummerWindow { week: u8 }
+    MatchWeek { round: u8 }
+    WinterWindow { round: u8 }
+    Completed
+}
+
+/// Authoritative league table row for a single club.
+/// Stores only primary match outcomes; points and goal difference are derived on read so they never drift.
+@derive(Copy, Eq, Show)
+pub struct StandingRow {
+    pub club_id: sim.domain.ClubId
+    pub won: u8
+    pub drawn: u8
+    pub lost: u8
+    pub goals_for: u16
+    pub goals_against: u16
+}
+
+/// Creates a zeroed table row at the start of a season.
+pub fn StandingRow.zero(club_id: sim.domain.ClubId) -> StandingRow {
+    StandingRow {
+        club_id,
+        won: 0,
+        drawn: 0,
+        lost: 0,
+        goals_for: 0,
+        goals_against: 0,
+    }
+}
+
+/// Total matches played, derived from W + D + L.
+pub fn StandingRow.played(row: StandingRow) -> u8 {
+    row.won + row.drawn + row.lost
+}
+
+/// League points under standard 3-1-0 European scoring.
+pub fn StandingRow.points(row: StandingRow) -> u16 {
+    row.won.to_u16() * 3 + row.drawn.to_u16()
+}
+
+/// Signed goal difference derived from goals scored and conceded.
+pub fn StandingRow.goal_difference(row: StandingRow) -> i32 {
+    row.goals_for.to_i32() - row.goals_against.to_i32()
+}
+
+/// Pure transition recording a completed fixture onto a club's standing row.
+pub fn StandingRow.record_result(row: StandingRow, scored: u8, conceded: u8) -> StandingRow {
+    let next_won = if scored > conceded { row.won + 1 } else { row.won }
+    let next_drawn = if scored == conceded { row.drawn + 1 } else { row.drawn }
+    let next_lost = if scored < conceded { row.lost + 1 } else { row.lost }
+    StandingRow {
+        club_id: row.club_id,
+        won: next_won,
+        drawn: next_drawn,
+        lost: next_lost,
+        goals_for: row.goals_for + scored.to_u16(),
+        goals_against: row.goals_against + conceded.to_u16(),
+    }
+}

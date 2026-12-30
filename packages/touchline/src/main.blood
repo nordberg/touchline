@@ -1,0 +1,99 @@
+namespace touchline
+
+@derive(Copy, cli.Command)
+priv struct Touchline {
+    @cli.Command(short: "n")
+    trials: u64 = 100
+    @cli.Command(short: "s")
+    seed: u64 = 20261230
+}
+
+priv fn bootstrap_squad() -> Vec<sim.domain.Player> {
+    let squad = Vec.with_capacity<sim.domain.Player>(18)
+    squad.push(sim.domain.Player {
+        id: sim.domain.PlayerId { raw: 1 },
+        is_goalkeeper: true,
+        defending: 72,
+        passing: 70,
+        finishing: 35,
+        pressing: 55,
+        pace: 64,
+        goalkeeping: 84,
+        stamina: 95,
+        morale: 82,
+        availability: .Available,
+    })
+    for id in 2u32..=18u32 {
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: id },
+            is_goalkeeper: false,
+            defending: 77,
+            passing: 79,
+            finishing: 76,
+            pressing: 80,
+            pace: 78,
+            goalkeeping: 20,
+            stamina: 92,
+            morale: 80,
+            availability: .Available,
+        })
+    }
+    squad
+}
+
+priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("touchline: stdout write failed: $kind")
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let opts = cli.parse<Touchline>(std.os.args()) catch {
+        u => {
+            if u.code == 0 {
+                if !write_stdout(u.message) { return 1 }
+            } else {
+                std.sys.Stdio.eprintln(u.message)
+            }
+            return u.code
+        }
+    }
+    if opts.trials == 0 || opts.trials > 10_000 {
+        std.sys.Stdio.eprintln("touchline: --trials must be between 1 and 10000")
+        return 2
+    }
+
+    let squad = bootstrap_squad()
+    let rival_plan = adapters.baseline.select_heuristic_plan(squad, .MidBlock) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: failed to build baseline rival plan: $e")
+            return 1
+        }
+    }
+
+    let cfg = bench.campaign.CampaignConfig {
+        model_id: "baseline-heuristic",
+        tier: .TitleContender,
+        master_seed: sim.domain.SeasonSeed { raw: opts.seed },
+        trial_count: opts.trials.to_u32(),
+    }
+
+    let summary = provide { adapters.baseline.BaselineHeuristicAgent, adapters.baseline.SilentTelemetry } {
+        bench.campaign.run_smoke_campaign(cfg, squad, rival_plan)
+    }
+
+    let msg = "touchline smoke benchmark: trials=${summary.trials_completed} seed=${opts.seed} p10=${summary.p10_points} p50=${summary.p50_points} p90=${summary.p90_points} triggers=${summary.total_triggers_fired} rejections=${summary.total_schema_rejections}\n"
+    if !write_stdout(msg) { return 1 }
+    0
+}
+
+/// Entry point for the Touchline CLI binary.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}
