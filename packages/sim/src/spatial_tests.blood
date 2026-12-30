@@ -1,0 +1,160 @@
+namespace sim.match_engine
+
+priv fn spatial_player(raw_id: u32, is_gk: bool, rating: sim.domain.Rating, stamina: sim.domain.Percentage) -> sim.domain.Player {
+    sim.domain.Player {
+        id: sim.domain.PlayerId { raw: raw_id },
+        is_goalkeeper: is_gk,
+        age: 25,
+        defending: rating,
+        passing: rating,
+        finishing: rating,
+        pressing: rating,
+        pace: rating,
+        goalkeeping: if is_gk { rating } else { 20 },
+        composure: rating,
+        aerial: rating,
+        tactical_iq: rating,
+        stamina,
+        morale: 80,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: .Either,
+    }
+}
+
+priv fn symmetric_roster(
+    rating: sim.domain.Rating,
+    stamina: sim.domain.Percentage,
+    profile: sim.tactics.TacticalProfile,
+) -> sim.tactics.ActiveMatchRoster fails { sim.tactics.MatchPlanParseError } {
+    let squad = Vec.with_capacity<sim.domain.Player>(14)
+    squad.push(spatial_player(1, true, rating, stamina))
+    for id in 2u32..=14u32 {
+        squad.push(spatial_player(id, false, rating, stamina))
+    }
+
+    // Symmetric 4-4-2 across all 5 channels.
+    let outfield: Vec<sim.domain.OutfieldSlot> = [
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 2 }, zone: sim.domain.PitchZone { row: 0, channel: 0 }, role: .FullBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 3 }, zone: sim.domain.PitchZone { row: 0, channel: 1 }, role: .CenterBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 4 }, zone: sim.domain.PitchZone { row: 0, channel: 3 }, role: .CenterBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 5 }, zone: sim.domain.PitchZone { row: 0, channel: 4 }, role: .FullBack },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 6 }, zone: sim.domain.PitchZone { row: 1, channel: 0 }, role: .Winger },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 7 }, zone: sim.domain.PitchZone { row: 1, channel: 1 }, role: .BoxToBox },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 8 }, zone: sim.domain.PitchZone { row: 1, channel: 3 }, role: .BoxToBox },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 9 }, zone: sim.domain.PitchZone { row: 1, channel: 4 }, role: .Winger },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 10 }, zone: sim.domain.PitchZone { row: 3, channel: 1 }, role: .Striker },
+        sim.domain.OutfieldSlot { player_id: sim.domain.PlayerId { raw: 11 }, zone: sim.domain.PitchZone { row: 3, channel: 3 }, role: .Striker },
+    ]
+    let bench: Vec<sim.domain.PlayerId> = [sim.domain.PlayerId { raw: 12 }, sim.domain.PlayerId { raw: 13 }]
+    let plan = sim.tactics.parse_match_plan(
+        squad,
+        sim.tactics.RawMatchPlanDraft {
+            lineup: sim.domain.RawLineupDraft {
+                goalkeeper: sim.domain.PlayerId { raw: 1 },
+                outfield: move outfield,
+                bench: move bench,
+            },
+            profile,
+            rules: [],
+        },
+    )?
+    sim.tactics.ActiveMatchRoster.from_plan(squad, plan)
+}
+
+test "effective_rating holds steady at >= 50 stamina and drops quadratically below 50" {
+    let r: sim.domain.Rating = 80
+    let fresh = effective_rating(r, 95, 70)
+    let threshold = effective_rating(r, 50, 70)
+    let mild = effective_rating(r, 35, 70)
+    let fatigued = effective_rating(r, 15, 70)
+    let exhausted = effective_rating(r, 0, 70)
+
+    assert fresh == threshold
+    assert mild < threshold
+    assert fatigued < mild
+    assert exhausted < fatigued
+    assert exhausted > 0
+    // Quadratic cliff: drop from 35->15 (20 pts) is strictly steeper than drop from 50->35 (15 pts).
+    assert (mild - fatigued) > (threshold - mild)
+}
+
+test "LeftOverload strictly increases channel 0..1 attack weight relative to RightOverload on symmetric squads" {
+    let left_roster = symmetric_roster(
+        78,
+        90,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .LeftOverload },
+    )?
+    let right_roster = symmetric_roster(
+        78,
+        90,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .RightOverload },
+    )?
+
+    let lw = project_zone_weights(left_roster, 75)
+    let rw = project_zone_weights(right_roster, 75)
+
+    for row in 0u64..4u64 {
+        let ch0 = row * 5
+        let ch1 = row * 5 + 1
+        let ch3 = row * 5 + 3
+        let ch4 = row * 5 + 4
+        assert lw.attack[ch0] > rw.attack[ch0]
+        assert lw.attack[ch1] > rw.attack[ch1]
+        assert rw.attack[ch3] > lw.attack[ch3]
+        assert rw.attack[ch4] > lw.attack[ch4]
+    }
+}
+
+test "dropping a player stamina from 85 to 20 strictly decreases their home zone press weight" {
+    let roster = symmetric_roster(
+        80,
+        85,
+        sim.tactics.TacticalProfile { press: .HighPress, progression: .BalancedBuild, focus: .BalancedWidth },
+    )?
+    let fresh_weights = project_zone_weights(roster, 80)
+
+    // Player 6 is at (row: 1, channel: 0) -> index 5.
+    roster.set_player_stamina(sim.domain.PlayerId { raw: 6 }, 20)
+    let tired_weights = project_zone_weights(roster, 80)
+
+    assert tired_weights.press[5] < fresh_weights.press[5]
+    assert tired_weights.attack[5] < fresh_weights.attack[5]
+    assert tired_weights.defend[5] < fresh_weights.defend[5]
+}
+
+test "project_zone_weights is strictly positive and bounded without overflow across random rosters" (seed: u64, mut tape: std.Tape) {
+    let rating = sim.domain.Rating(tape.uint_span(1, 99).to_u8())
+    let stamina = sim.domain.Percentage(tape.uint_span(0, 100).to_u8())
+    let cohesion = sim.domain.Percentage(tape.uint_span(0, 100).to_u8())
+    let press: sim.tactics.PressRegime = match tape.pick(4) {
+        0 => .LowBlock
+        1 => .MidBlock
+        2 => .HighPress
+        _ => .CounterPress
+    }
+    let focus: sim.tactics.ChannelFocus = match tape.pick(5) {
+        0 => .LeftOverload
+        1 => .HalfSpaces
+        2 => .CentralThrough
+        3 => .RightOverload
+        _ => .BalancedWidth
+    }
+
+    let roster = symmetric_roster(
+        rating,
+        stamina,
+        sim.tactics.TacticalProfile { press, progression: .BalancedBuild, focus },
+    )?
+    let w = project_zone_weights(roster, cohesion)
+
+    for idx in 0u64..ZONE_COUNT {
+        assert w.attack[idx] > 0
+        assert w.defend[idx] > 0
+        assert w.press[idx] > 0
+        assert w.attack[idx] < 100_000
+        assert w.defend[idx] < 100_000
+        assert w.press[idx] < 100_000
+        assert invert_zone_index(invert_zone_index(idx)) == idx
+    }
+}

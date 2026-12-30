@@ -1,0 +1,211 @@
+namespace sim.match_engine
+
+/// Total discrete zones on the 4x5 spatial pitch grid.
+pub const ZONE_COUNT: u64 = 20
+
+/// Floor applied to every zone weight so no cell ever reaches zero or causes division by zero.
+priv const ZONE_FLOOR: u32 = 50
+
+/// Projected spatial influence across the 4x5 pitch grid (row-major: `row * 5 + channel`).
+/// All values are strictly positive fixed-point integers with zero floating point.
+@derive(Eq, Show)
+pub struct ZoneWeights {
+    pub attack: [u32; 20]
+    pub defend: [u32; 20]
+    pub press: [u32; 20]
+}
+
+/// Symmetric coordinate inversion when possession changes hands: `row' = 3 - row`, `ch' = 4 - ch`.
+pub fn invert_zone_index(idx: u64) -> u64 requires idx < 20 {
+    19 - idx
+}
+
+/// Pure integer stamina and morale effectiveness curve returning a 10x-scaled effective rating
+/// (`1..=1070`, always strictly positive).
+/// - Stamina >= 50%: 100% effective attributes.
+/// - Stamina < 50%: quadratic fatigue cliff dropping to ~62% at 15% stamina (floor 40% at 0%).
+/// - Morale 0..=100: linear modifier from 0.90x (`9_000` bp) to 1.08x (`10_800` bp).
+pub fn effective_rating(
+    base: sim.domain.Rating,
+    stamina: sim.domain.Percentage,
+    morale: sim.domain.Percentage,
+) -> u32 {
+    let base_raw: u8 = base
+    let stam_raw: u8 = stamina
+    let morale_raw: u8 = morale
+
+    let stam_bp: u64 = if stam_raw >= 50 {
+        10_000
+    } else {
+        let deficit: u64 = (50u8 - stam_raw).to_u64()
+        let penalty: u64 = (deficit * deficit * 7_600) / 2_500
+        if penalty >= 6_000 { 4_000 } else { 10_000 - penalty }
+    }
+
+    let morale_bp: u64 = 9_000 + (morale_raw.to_u64() * 18)
+    let scaled: u64 = (base_raw.to_u64() * 10 * stam_bp * morale_bp) / 100_000_000
+    if scaled == 0 { 1 } else { scaled.to_u32() }
+}
+
+priv fn role_attack_bp(role: sim.domain.OutfieldRole) -> u64 {
+    match role {
+        .CenterBack => 7_000
+        .FullBack => 8_800
+        .WingBack => 10_400
+        .HoldingMid => 8_500
+        .BoxToBox => 10_200
+        .Playmaker => 11_500
+        .Winger => 11_400
+        .InsideForward => 11_800
+        .Striker => 12_400
+    }
+}
+
+priv fn role_defend_bp(role: sim.domain.OutfieldRole) -> u64 {
+    match role {
+        .CenterBack => 12_400
+        .FullBack => 11_400
+        .WingBack => 10_000
+        .HoldingMid => 11_800
+        .BoxToBox => 10_200
+        .Playmaker => 8_200
+        .Winger => 8_000
+        .InsideForward => 7_800
+        .Striker => 7_000
+    }
+}
+
+priv fn role_press_bp(role: sim.domain.OutfieldRole) -> u64 {
+    match role {
+        .CenterBack => 8_500
+        .FullBack => 9_800
+        .WingBack => 11_000
+        .HoldingMid => 10_800
+        .BoxToBox => 11_600
+        .Playmaker => 9_600
+        .Winger => 11_200
+        .InsideForward => 10_800
+        .Striker => 10_200
+    }
+}
+
+priv fn press_defend_bp(press: sim.tactics.PressRegime, row: u64) -> u64 {
+    match press {
+        .LowBlock => if row <= 1 { 12_200 } else { 8_800 }
+        .MidBlock => if row == 1 { 10_800 } else { 10_000 }
+        .HighPress => if row == 0 { 8_600 } else if row >= 2 { 10_800 } else { 10_000 }
+        .CounterPress => if row == 0 { 8_200 } else if row >= 2 { 11_200 } else { 10_400 }
+    }
+}
+
+priv fn press_intensity_bp(press: sim.tactics.PressRegime, row: u64) -> u64 {
+    match press {
+        .LowBlock => if row >= 2 { 7_800 } else { 10_400 }
+        .MidBlock => if row == 1 { 10_600 } else { 10_000 }
+        .HighPress => if row >= 2 { 12_800 } else { 10_200 }
+        .CounterPress => if row >= 1 { 13_400 } else { 10_000 }
+    }
+}
+
+priv fn channel_attack_bp(focus: sim.tactics.ChannelFocus, ch: u64) -> u64 {
+    match focus {
+        .LeftOverload => if ch <= 1 { 12_500 } else if ch >= 3 { 8_800 } else { 10_000 }
+        .RightOverload => if ch >= 3 { 12_500 } else if ch <= 1 { 8_800 } else { 10_000 }
+        .HalfSpaces => if ch == 1 || ch == 3 { 12_200 } else { 9_400 }
+        .CentralThrough => if ch == 2 { 12_500 } else if ch == 0 || ch == 4 { 9_000 } else { 10_000 }
+        .BalancedWidth => 10_000
+    }
+}
+
+priv fn add_weighted(mut arr: [u32; 20], idx: u64, amount: u64, share_bp: u64) {
+    let delta = (amount * share_bp) / 10_000
+    arr[idx] += delta.to_u32()
+}
+
+/// Projects each active outfielder's effective attributes onto their home `PitchZone` (60%) and
+/// 4-connected orthogonal neighbors (10% each), modulated by `OutfieldRole`, `PressRegime`,
+/// `ChannelFocus`, and squad `cohesion`.
+pub fn project_zone_weights(
+    roster: sim.tactics.ActiveMatchRoster,
+    cohesion: sim.domain.Percentage,
+) -> ZoneWeights {
+    let attack: [u32; 20] = [ZONE_FLOOR; 20]
+    let defend: [u32; 20] = [ZONE_FLOOR; 20]
+    let press: [u32; 20] = [ZONE_FLOOR; 20]
+
+    for slot in roster.outfield_slots() {
+        let .Some(ps) = roster.player_state(slot.player_id) else { continue }
+        let p = ps.player
+        let stam = ps.stamina
+        let mor = p.morale
+
+        let eff_pass = effective_rating(p.passing, stam, mor).to_u64()
+        let eff_fin = effective_rating(p.finishing, stam, mor).to_u64()
+        let eff_pace = effective_rating(p.pace, stam, mor).to_u64()
+        let eff_def = effective_rating(p.defending, stam, mor).to_u64()
+        let eff_press = effective_rating(p.pressing, stam, mor).to_u64()
+        let eff_aer = effective_rating(p.aerial, stam, mor).to_u64()
+        let eff_comp = effective_rating(p.composure, stam, mor).to_u64()
+        let eff_iq = effective_rating(p.tactical_iq, stam, mor).to_u64()
+
+        let att_raw = ((eff_pass * 3 + eff_fin * 3 + eff_pace * 2 + eff_iq * 2) / 10)
+            * role_attack_bp(slot.role) / 10_000
+        let def_raw = ((eff_def * 4 + eff_aer * 2 + eff_comp * 2 + eff_iq * 2) / 10)
+            * role_defend_bp(slot.role) / 10_000
+        let prs_raw = ((eff_press * 5 + eff_pace * 3 + eff_iq * 2) / 10)
+            * role_press_bp(slot.role) / 10_000
+
+        let row_u8: u8 = slot.zone.row
+        let ch_u8: u8 = slot.zone.channel
+        let r = row_u8.to_u64()
+        let c = ch_u8.to_u64()
+        let home_idx = r * 5 + c
+
+        add_weighted(mut attack, home_idx, att_raw, 6_000)
+        add_weighted(mut defend, home_idx, def_raw, 6_000)
+        add_weighted(mut press, home_idx, prs_raw, 6_000)
+
+        if r > 0 {
+            let n = (r - 1) * 5 + c
+            add_weighted(mut attack, n, att_raw, 1_000)
+            add_weighted(mut defend, n, def_raw, 1_000)
+            add_weighted(mut press, n, prs_raw, 1_000)
+        }
+        if r < 3 {
+            let n = (r + 1) * 5 + c
+            add_weighted(mut attack, n, att_raw, 1_000)
+            add_weighted(mut defend, n, def_raw, 1_000)
+            add_weighted(mut press, n, prs_raw, 1_000)
+        }
+        if c > 0 {
+            let n = r * 5 + (c - 1)
+            add_weighted(mut attack, n, att_raw, 1_000)
+            add_weighted(mut defend, n, def_raw, 1_000)
+            add_weighted(mut press, n, prs_raw, 1_000)
+        }
+        if c < 4 {
+            let n = r * 5 + (c + 1)
+            add_weighted(mut attack, n, att_raw, 1_000)
+            add_weighted(mut defend, n, def_raw, 1_000)
+            add_weighted(mut press, n, prs_raw, 1_000)
+        }
+    }
+
+    let profile = roster.profile()
+    let coh_raw: u8 = cohesion
+    let coh_bp: u64 = 8_500 + (coh_raw.to_u64() * 30)
+
+    for idx in 0u64..ZONE_COUNT {
+        let r = idx / 5
+        let c = idx % 5
+        let att_scaled = (attack[idx].to_u64() * channel_attack_bp(profile.focus, c) * coh_bp) / 100_000_000
+        let def_scaled = (defend[idx].to_u64() * press_defend_bp(profile.press, r) * coh_bp) / 100_000_000
+        let prs_scaled = (press[idx].to_u64() * press_intensity_bp(profile.press, r) * coh_bp) / 100_000_000
+
+        attack[idx] = if att_scaled == 0 { 1 } else { att_scaled.to_u32() }
+        defend[idx] = if def_scaled == 0 { 1 } else { def_scaled.to_u32() }
+        press[idx] = if prs_scaled == 0 { 1 } else { prs_scaled.to_u32() }
+    }
+
+    ZoneWeights { attack, defend, press }
+}
