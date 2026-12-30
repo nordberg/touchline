@@ -1,0 +1,140 @@
+namespace sim.match_engine
+
+priv fn uniform_weights(val: u32) -> ZoneWeights {
+    ZoneWeights {
+        attack: [val; 20],
+        defend: [val; 20],
+        press: [val; 20],
+    }
+}
+
+priv fn random_weights(mut rng: std.rand.Rng) -> ZoneWeights {
+    let attack: [u32; 20] = [1; 20]
+    let defend: [u32; 20] = [1; 20]
+    let press: [u32; 20] = [1; 20]
+    for i in 0u64..ZONE_COUNT {
+        attack[i] = 100 + rng.below(2_500).to_u32()
+        defend[i] = 100 + rng.below(2_500).to_u32()
+        press[i] = 100 + rng.below(2_500).to_u32()
+    }
+    ZoneWeights { attack, defend, press }
+}
+
+priv fn pick_profile(mut rng: std.rand.Rng) -> sim.tactics.TacticalProfile {
+    let press: sim.tactics.PressRegime = match rng.below(4) {
+        0 => .LowBlock
+        1 => .MidBlock
+        2 => .HighPress
+        _ => .CounterPress
+    }
+    let progression: sim.tactics.ProgressionStyle = match rng.below(4) {
+        0 => .PatientPossession
+        1 => .BalancedBuild
+        2 => .VerticalCounter
+        _ => .DirectChannel
+    }
+    let focus: sim.tactics.ChannelFocus = match rng.below(5) {
+        0 => .LeftOverload
+        1 => .HalfSpaces
+        2 => .CentralThrough
+        3 => .RightOverload
+        _ => .BalancedWidth
+    }
+    sim.tactics.TacticalProfile { press, progression, focus }
+}
+
+test "1,000 random ZoneWeights pairs always terminate in <= 8 hops with xg_milli <= 990" (seed: u64, mut tape: std.Tape) {
+    let rng = std.rand.seeded(seed ^ tape.pick_any())
+    let empty_slots: [sim.domain.OutfieldSlot; 0] = []
+    let goals: u32 = 0
+    let shots: u32 = 0
+
+    for _ in 0..1_000 {
+        let att = random_weights(mut rng)
+        let def = random_weights(mut rng)
+        let att_prof = pick_profile(mut rng)
+        let def_prof = pick_profile(mut rng)
+        let gk = sim.domain.Rating((1 + rng.below(99)).to_u8())
+
+        let trace = simulate_possession(att, def, att_prof, def_prof, gk, empty_slots, mut rng)
+        assert trace.hops <= MAX_POSSESSION_HOPS
+        match trace.outcome {
+            .Goal { xg_milli, .. } => {
+                assert xg_milli > 0
+                assert xg_milli <= MAX_SINGLE_SHOT_XG_MILLI
+                goals += 1
+                shots += 1
+            }
+            .SavedOrMissed { xg_milli, .. } => {
+                assert xg_milli > 0
+                assert xg_milli <= MAX_SINGLE_SHOT_XG_MILLI
+                shots += 1
+            }
+            .Turnover { .. } | .FoulStoppage { .. } | .DeadBall => {}
+        }
+    }
+    // Sanity check that the state machine actually produces shots and goals rather than dead-ending.
+    assert shots > 50
+    assert goals > 0
+}
+
+test "VerticalCounter vs HighPress yields higher TransitionCounter box entries than PatientPossession vs LowBlock" {
+    let att = uniform_weights(750)
+    let def = uniform_weights(750)
+    let empty_slots: [sim.domain.OutfieldSlot; 0] = []
+
+    let counter_prof = sim.tactics.TacticalProfile {
+        press: .MidBlock,
+        progression: .VerticalCounter,
+        focus: .BalancedWidth,
+    }
+    let high_press_prof = sim.tactics.TacticalProfile {
+        press: .HighPress,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+    let patient_prof = sim.tactics.TacticalProfile {
+        press: .MidBlock,
+        progression: .PatientPossession,
+        focus: .BalancedWidth,
+    }
+    let low_block_prof = sim.tactics.TacticalProfile {
+        press: .LowBlock,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+
+    let rng_a = std.rand.seeded(2026_0203)
+    let rng_b = std.rand.seeded(2026_0203)
+    let counter_box_entries: u32 = 0
+    let patient_box_entries: u32 = 0
+
+    for _ in 0..1_000 {
+        let t_a = simulate_possession(att, def, counter_prof, high_press_prof, 75, empty_slots, mut rng_a)
+        if t_a.origin == .TransitionCounter && t_a.entered_box {
+            counter_box_entries += 1
+        }
+        let t_b = simulate_possession(att, def, patient_prof, low_block_prof, 75, empty_slots, mut rng_b)
+        if t_b.origin == .TransitionCounter && t_b.entered_box {
+            patient_box_entries += 1
+        }
+    }
+
+    assert counter_box_entries > patient_box_entries * 3
+}
+
+test "step_possession is bit-exact deterministic for identical inputs and RNG state" (seed: u64, mut tape: std.Tape) {
+    let rng_setup = std.rand.seeded(seed ^ tape.pick_any())
+    let att = random_weights(mut rng_setup)
+    let def = random_weights(mut rng_setup)
+    let att_prof = pick_profile(mut rng_setup)
+    let def_prof = pick_profile(mut rng_setup)
+    let gk = sim.domain.Rating((1 + rng_setup.below(99)).to_u8())
+
+    let s = rng_setup.next()
+    let rng_a = std.rand.seeded(s)
+    let rng_b = std.rand.seeded(s)
+    let out_a = step_possession(att, def, att_prof, def_prof, gk, mut rng_a)
+    let out_b = step_possession(att, def, att_prof, def_prof, gk, mut rng_b)
+    assert out_a == out_b
+}

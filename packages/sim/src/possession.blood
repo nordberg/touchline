@@ -1,0 +1,499 @@
+namespace sim.match_engine
+
+/// Hard upper bound on zone hops per possession so every possession terminates in O(1) steps.
+pub const MAX_POSSESSION_HOPS: u8 = 8
+
+/// Maximum milli-xG permitted for any single shot (`0.990 xG`).
+pub const MAX_SINGLE_SHOT_XG_MILLI: u32 = 990
+
+/// Discrete phase in the spatial possession Markov state machine.
+@derive(Copy, Eq, Show)
+pub enum PossessionPhase {
+    BuildUp
+    Progression
+    FinalThird
+    BoxCreation
+    HighTurnover
+    TransitionCounter
+    SetPiece
+}
+
+/// Disciplinary card result on a foul stoppage (mutually exclusive sum type).
+@derive(Copy, Eq, Show)
+pub enum CardOutcome {
+    NoCard
+    YellowCard
+    DirectRed
+}
+
+/// Origin classification of a possession for transition and causal telemetry.
+@derive(Copy, Eq, Show)
+pub enum PossessionOrigin {
+    OpenPlay
+    HighTurnover
+    TransitionCounter
+    SetPiece
+}
+
+/// Terminal outcome of a single possession.
+@derive(Copy, Eq, Show)
+pub enum PossessionOutcome {
+    Goal { scorer: sim.domain.PlayerId, xg_milli: u32 }
+    SavedOrMissed { shooter: sim.domain.PlayerId, xg_milli: u32 }
+    Turnover { at_zone: sim.domain.PitchZone }
+    FoulStoppage { card: CardOutcome, injured: Option<sim.domain.PlayerId> }
+    DeadBall
+}
+
+/// Detailed possession trace carrying both the terminal outcome and spatial telemetry.
+@derive(Copy, Eq, Show)
+pub struct PossessionTrace {
+    pub outcome: PossessionOutcome
+    pub origin: PossessionOrigin
+    pub hops: u8
+    pub final_zone: sim.domain.PitchZone
+    pub entered_box: bool
+}
+
+priv fn make_zone(row: u64, ch: u64) -> sim.domain.PitchZone {
+    let r = std.num.min(row, 3u64).to_u8()
+    let c = std.num.min(ch, 4u64).to_u8()
+    sim.domain.PitchZone {
+        row: sim.domain.PitchRow(r),
+        channel: sim.domain.PitchChannel(c),
+    }
+}
+
+/// Pure fixed-point duel probability in basis points `[500, 9500]`.
+/// Maps equal weights (`att == def`) to `base_bp`, shifting linearly by up to `+-swing_bp`.
+priv fn contest_bp(att_val: u32, def_val: u32, base_bp: u64, swing_bp: u64) -> u64 {
+    let a = if att_val == 0 { 1u64 } else { att_val.to_u64() }
+    let d = if def_val == 0 { 1u64 } else { def_val.to_u64() }
+    let ratio_bp = (a * 10_000) / (a + d)
+    let shifted: i64 = base_bp.to_i64() + ((ratio_bp.to_i64() - 5_000) * swing_bp.to_i64()) / 5_000
+    if shifted < 500 {
+        500
+    } else if shifted > 9_500 {
+        9_500
+    } else {
+        shifted.to_u64()
+    }
+}
+
+priv fn focus_channel_bonus(focus: sim.tactics.ChannelFocus, ch: u64) -> u64 {
+    match focus {
+        .LeftOverload => if ch <= 1 { 260 } else if ch >= 3 { 40 } else { 80 }
+        .RightOverload => if ch >= 3 { 260 } else if ch <= 1 { 40 } else { 80 }
+        .HalfSpaces => if ch == 1 || ch == 3 { 220 } else { 70 }
+        .CentralThrough => if ch == 2 { 250 } else if ch == 1 || ch == 3 { 90 } else { 40 }
+        .BalancedWidth => 100
+    }
+}
+
+priv fn pick_channel_for_row(
+    att: ZoneWeights,
+    focus: sim.tactics.ChannelFocus,
+    row: u64,
+    mut rng: std.rand.Rng,
+) -> u64 {
+    let weights: [u64; 5] = [1; 5]
+    let total: u64 = 0
+    for c in 0u64..5u64 {
+        let w = (att.attack[row * 5 + c].to_u64() * focus_channel_bonus(focus, c)) / 100 + 1
+        weights[c] = w
+        total += w
+    }
+    let roll = rng.below(total)
+    let acc: u64 = 0
+    for c in 0u64..5u64 {
+        acc += weights[c]
+        if roll < acc { return c }
+    }
+    2
+}
+
+priv fn pick_next_channel(
+    att: ZoneWeights,
+    focus: sim.tactics.ChannelFocus,
+    next_row: u64,
+    cur_ch: u64,
+    mut rng: std.rand.Rng,
+) -> u64 {
+    let lo = if cur_ch > 0 { cur_ch - 1 } else { 0 }
+    let hi = if cur_ch < 4 { cur_ch + 1 } else { 4 }
+    let total: u64 = 0
+    for c in lo..=hi {
+        total += (att.attack[next_row * 5 + c].to_u64() * focus_channel_bonus(focus, c)) / 100 + 1
+    }
+    let roll = rng.below(total)
+    let acc: u64 = 0
+    for c in lo..=hi {
+        acc += (att.attack[next_row * 5 + c].to_u64() * focus_channel_bonus(focus, c)) / 100 + 1
+        if roll < acc { return c }
+    }
+    cur_ch
+}
+
+priv fn nearest_player_id(slots: [sim.domain.OutfieldSlot], row: u64, ch: u64) -> sim.domain.PlayerId {
+    if slots.len() == 0 {
+        return sim.domain.PlayerId { raw: 0 }
+    }
+    let best_id = slots[0].player_id
+    let best_dist: u64 = 100
+    for slot in slots {
+        let sr: u8 = slot.zone.row
+        let sc: u8 = slot.zone.channel
+        let dr = if sr.to_u64() >= row { sr.to_u64() - row } else { row - sr.to_u64() }
+        let dc = if sc.to_u64() >= ch { sc.to_u64() - ch } else { ch - sc.to_u64() }
+        let dist = dr * 2 + dc
+        if dist < best_dist {
+            best_dist = dist
+            best_id = slot.player_id
+        }
+    }
+    best_id
+}
+
+priv fn transition_start_bp(
+    att_prog: sim.tactics.ProgressionStyle,
+    def_press: sim.tactics.PressRegime,
+) -> u64 {
+    let prog_factor: u64 = match att_prog {
+        .VerticalCounter => 2_200
+        .DirectChannel => 1_700
+        .BalancedBuild => 900
+        .PatientPossession => 450
+    }
+    let press_exposure: u64 = match def_press {
+        .CounterPress => 1_450
+        .HighPress => 1_350
+        .MidBlock => 850
+        .LowBlock => 400
+    }
+    (prog_factor * press_exposure) / 1_000
+}
+
+priv fn high_turnover_start_bp(
+    att_press: sim.tactics.PressRegime,
+    def_prog: sim.tactics.ProgressionStyle,
+) -> u64 {
+    let press_bonus: u64 = match att_press {
+        .CounterPress => 1_300
+        .HighPress => 1_100
+        .MidBlock => 500
+        .LowBlock => 200
+    }
+    let build_risk: u64 = match def_prog {
+        .PatientPossession => 1_150
+        .BalancedBuild => 950
+        .VerticalCounter => 800
+        .DirectChannel => 700
+    }
+    (press_bonus * build_risk) / 1_000
+}
+
+priv fn resolve_shot(
+    att: ZoneWeights,
+    def: ZoneWeights,
+    ch: u64,
+    gk_rating: sim.domain.Rating,
+    origin: PossessionOrigin,
+    att_slots: [sim.domain.OutfieldSlot],
+    mut rng: std.rand.Rng,
+) -> PossessionOutcome {
+    let att_idx = 3 * 5 + ch
+    let def_idx = invert_zone_index(att_idx)
+    let att_w = att.attack[att_idx].to_u64()
+    let def_w = def.defend[def_idx].to_u64()
+
+    let base_xg: u64 = if ch == 2 {
+        185
+    } else if ch == 1 || ch == 3 {
+        150
+    } else {
+        95
+    }
+    let origin_bonus: u64 = match origin {
+        .TransitionCounter => 55
+        .HighTurnover => 45
+        .SetPiece => 20
+        .OpenPlay => 0
+    }
+
+    // Scale base xG by attacking dominance in the box zone (`0.55x..1.65x`).
+    let ratio_bp = (att_w * 10_000) / (att_w + def_w)
+    let dominance_bp: u64 = 5_500 + (ratio_bp * 11_000) / 10_000
+    let gk_raw: u8 = gk_rating
+    // Higher goalkeeper rating trims shot conversion (`1.12x` at 50 GK -> `0.88x` at 90 GK).
+    let gk_bp: u64 = if gk_raw >= 95 { 8_500 } else { 11_500 - ((gk_raw.to_u64() * 3_000) / 95) }
+
+    let raw_xg = (((base_xg + origin_bonus) * dominance_bp) / 10_000 * gk_bp) / 10_000
+    let xg_milli: u32 = if raw_xg < 35 {
+        35
+    } else if raw_xg > MAX_SINGLE_SHOT_XG_MILLI.to_u64() {
+        MAX_SINGLE_SHOT_XG_MILLI
+    } else {
+        raw_xg.to_u32()
+    }
+
+    let actor = nearest_player_id(att_slots, 3, ch)
+    if rng.below(1_000) < xg_milli.to_u64() {
+        .Goal { scorer: actor, xg_milli }
+    } else {
+        .SavedOrMissed { shooter: actor, xg_milli }
+    }
+}
+
+priv fn resolve_foul(
+    att_slots: [sim.domain.OutfieldSlot],
+    row: u64,
+    ch: u64,
+    mut rng: std.rand.Rng,
+) -> PossessionOutcome {
+    let card_roll = rng.below(10_000)
+    let card: CardOutcome = if card_roll < 220 {
+        .DirectRed
+    } else if card_roll < 2_600 {
+        .YellowCard
+    } else {
+        .NoCard
+    }
+    let injured: Option<sim.domain.PlayerId> = if rng.below(10_000) < 350 && att_slots.len() > 0 {
+        .Some(nearest_player_id(att_slots, row, ch))
+    } else {
+        .None
+    }
+    .FoulStoppage { card, injured }
+}
+
+/// Simulates one spatial possession through the bounded Markov phase state machine (`<= 8` hops),
+/// returning both the terminal outcome and spatial telemetry for match-level reporting.
+pub fn simulate_possession(
+    att: ZoneWeights,
+    def: ZoneWeights,
+    att_profile: sim.tactics.TacticalProfile,
+    def_profile: sim.tactics.TacticalProfile,
+    gk_rating: sim.domain.Rating,
+    att_slots: [sim.domain.OutfieldSlot],
+    mut rng: std.rand.Rng,
+) -> PossessionTrace {
+    let start_roll = rng.below(10_000)
+    let trans_bp = transition_start_bp(att_profile.progression, def_profile.press)
+    let high_to_bp = high_turnover_start_bp(att_profile.press, def_profile.progression)
+
+    let init_phase: PossessionPhase = if start_roll < trans_bp {
+        .TransitionCounter
+    } else if start_roll < trans_bp + high_to_bp {
+        .HighTurnover
+    } else {
+        .BuildUp
+    }
+
+    let init_row: u64 = match init_phase {
+        .BuildUp => 0
+        .TransitionCounter => 1
+        .HighTurnover => 2
+        _ => 0
+    }
+    let init_origin: PossessionOrigin = match init_phase {
+        .TransitionCounter => .TransitionCounter
+        .HighTurnover => .HighTurnover
+        _ => .OpenPlay
+    }
+    let init_ch = pick_channel_for_row(att, att_profile.focus, init_row, mut rng)
+
+    loop (
+        phase: PossessionPhase = init_phase,
+        row: u64 = init_row,
+        ch: u64 = init_ch,
+        hops: u8 = 0,
+        origin: PossessionOrigin = init_origin,
+        entered_box: bool = false,
+    ) {
+        if hops >= MAX_POSSESSION_HOPS {
+            break PossessionTrace {
+                outcome: .DeadBall,
+                origin,
+                hops,
+                final_zone: make_zone(row, ch),
+                entered_box,
+            }
+        }
+
+        let att_idx = row * 5 + ch
+        let def_idx = invert_zone_index(att_idx)
+
+        match phase {
+            .BuildUp => {
+                let style_bonus: u64 = match att_profile.progression {
+                    .PatientPossession => 7_200
+                    .BalancedBuild => 6_500
+                    .VerticalCounter => 6_000
+                    .DirectChannel => 5_700
+                }
+                let pass_bp = contest_bp(att.attack[att_idx], def.press[def_idx], style_bonus, 2_200)
+                let roll = rng.below(10_000)
+                if roll < pass_bp {
+                    let next_row: u64 = if att_profile.progression == .DirectChannel && rng.below(10_000) < 3_000 {
+                        2
+                    } else {
+                        1
+                    }
+                    let next_phase: PossessionPhase = if next_row == 2 { .FinalThird } else { .Progression }
+                    let next_ch = pick_next_channel(att, att_profile.focus, next_row, ch, mut rng)
+                    continue(next_phase, next_row, next_ch, hops + 1, origin, entered_box)
+                } else {
+                    break PossessionTrace {
+                        outcome: .Turnover { at_zone: make_zone(row, ch) },
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                }
+            }
+            .Progression => {
+                let def_combined = def.defend[def_idx] + def.press[def_idx] / 2
+                let adv_bp = contest_bp(att.attack[att_idx], def_combined, 5_600, 2_500)
+                let roll = rng.below(10_000)
+                if roll < adv_bp {
+                    let next_ch = pick_next_channel(att, att_profile.focus, 2, ch, mut rng)
+                    let break_counter = att_profile.progression == .VerticalCounter
+                        && (def_profile.press == .HighPress || def_profile.press == .CounterPress)
+                        && rng.below(10_000) < 3_500
+                    if break_counter {
+                        continue(.TransitionCounter, 2, next_ch, hops + 1, .TransitionCounter, entered_box)
+                    }
+                    continue(.FinalThird, 2, next_ch, hops + 1, origin, entered_box)
+                } else if roll < adv_bp + 550 {
+                    break PossessionTrace {
+                        outcome: resolve_foul(att_slots, row, ch, mut rng),
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                } else {
+                    break PossessionTrace {
+                        outcome: .Turnover { at_zone: make_zone(row, ch) },
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                }
+            }
+            .FinalThird => {
+                let entry_base: u64 = if def_profile.press == .LowBlock { 4_400 } else { 5_100 }
+                let entry_bp = contest_bp(att.attack[att_idx], def.defend[def_idx], entry_base, 2_600)
+                let set_piece_bp: u64 = if def_profile.press == .LowBlock { 1_300 } else { 850 }
+                let roll = rng.below(10_000)
+                if roll < entry_bp {
+                    let next_ch = pick_next_channel(att, att_profile.focus, 3, ch, mut rng)
+                    continue(.BoxCreation, 3, next_ch, hops + 1, origin, true)
+                } else if roll < entry_bp + set_piece_bp {
+                    continue(.SetPiece, 3, 2, hops + 1, .SetPiece, true)
+                } else if roll < entry_bp + set_piece_bp + 450 {
+                    break PossessionTrace {
+                        outcome: resolve_foul(att_slots, row, ch, mut rng),
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                } else {
+                    break PossessionTrace {
+                        outcome: .Turnover { at_zone: make_zone(row, ch) },
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                }
+            }
+            .HighTurnover => {
+                let exploit_bp = contest_bp(att.attack[att_idx], def.defend[def_idx], 6_400, 2_200)
+                if rng.below(10_000) < exploit_bp {
+                    let next_ch = pick_next_channel(att, att_profile.focus, 3, ch, mut rng)
+                    continue(.BoxCreation, 3, next_ch, hops + 1, .HighTurnover, true)
+                } else {
+                    continue(.FinalThird, 2, ch, hops + 1, origin, entered_box)
+                }
+            }
+            .TransitionCounter => {
+                let break_bp = contest_bp(att.attack[att_idx], def.defend[def_idx], 6_600, 2_400)
+                let roll = rng.below(10_000)
+                if roll < break_bp {
+                    let next_ch = pick_next_channel(att, att_profile.focus, 3, ch, mut rng)
+                    continue(.BoxCreation, 3, next_ch, hops + 1, .TransitionCounter, true)
+                } else if roll < break_bp + 2_200 {
+                    continue(.Progression, 1, ch, hops + 1, origin, entered_box)
+                } else {
+                    break PossessionTrace {
+                        outcome: .Turnover { at_zone: make_zone(row, ch) },
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(row, ch),
+                        entered_box,
+                    }
+                }
+            }
+            .SetPiece => {
+                let shot_bp = contest_bp(att.attack[att_idx], def.defend[def_idx], 6_200, 1_800)
+                if rng.below(10_000) < shot_bp {
+                    let shot = resolve_shot(att, def, ch, gk_rating, .SetPiece, att_slots, mut rng)
+                    break PossessionTrace {
+                        outcome: shot,
+                        origin: .SetPiece,
+                        hops: hops + 1,
+                        final_zone: make_zone(3, ch),
+                        entered_box: true,
+                    }
+                } else {
+                    break PossessionTrace {
+                        outcome: .DeadBall,
+                        origin: .SetPiece,
+                        hops: hops + 1,
+                        final_zone: make_zone(3, ch),
+                        entered_box: true,
+                    }
+                }
+            }
+            .BoxCreation => {
+                let shot_bp = contest_bp(att.attack[att_idx], def.defend[def_idx], 6_800, 2_000)
+                if rng.below(10_000) < shot_bp {
+                    let shot = resolve_shot(att, def, ch, gk_rating, origin, att_slots, mut rng)
+                    break PossessionTrace {
+                        outcome: shot,
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(3, ch),
+                        entered_box: true,
+                    }
+                } else {
+                    break PossessionTrace {
+                        outcome: .DeadBall,
+                        origin,
+                        hops: hops + 1,
+                        final_zone: make_zone(3, ch),
+                        entered_box: true,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Pure possession step entry point returning the terminal `PossessionOutcome` in `<= 8` hops.
+pub fn step_possession(
+    att: ZoneWeights,
+    def: ZoneWeights,
+    att_profile: sim.tactics.TacticalProfile,
+    def_profile: sim.tactics.TacticalProfile,
+    gk_rating: sim.domain.Rating,
+    mut rng: std.rand.Rng,
+) -> PossessionOutcome {
+    let empty_slots: [sim.domain.OutfieldSlot; 0] = []
+    let trace = simulate_possession(att, def, att_profile, def_profile, gk_rating, empty_slots, mut rng)
+    trace.outcome
+}
