@@ -220,6 +220,14 @@ pub fn apply_weekly_training(
     let recovered_players: u8 = 0
     let res_morale = morale_result_delta(last_result)
 
+    let avail_gks: u64 = 0
+    let avail_outfield: u64 = 0
+    for p in snapshot {
+        if p.availability is .Available {
+            if p.is_goalkeeper { avail_gks += 1 } else { avail_outfield += 1 }
+        }
+    }
+
     for p in snapshot {
         let stam_raw: u8 = p.stamina
         let mor_raw: u8 = p.morale
@@ -236,6 +244,7 @@ pub fn apply_weekly_training(
                 if weeks_remaining <= 1 {
                     next_avail = .Available
                     recovered_players += 1
+                    if p.is_goalkeeper { avail_gks += 1 } else { avail_outfield += 1 }
                 } else {
                     next_avail = .Injured { weeks_remaining: weeks_remaining - 1 }
                 }
@@ -245,6 +254,7 @@ pub fn apply_weekly_training(
                 if last_result != .NoMatch {
                     if matches_remaining <= 1 {
                         next_avail = .Available
+                        if p.is_goalkeeper { avail_gks += 1 } else { avail_outfield += 1 }
                     } else {
                         next_avail = .Suspended { matches_remaining: matches_remaining - 1 }
                     }
@@ -254,11 +264,13 @@ pub fn apply_weekly_training(
                 let delta = stamina_net_delta(directive.focus, directive.intensity, rested)
                 next_stam = clamp_pct(stam_raw.to_i32() + delta)
 
+                let can_injure = if p.is_goalkeeper { avail_gks > 1 } else { avail_outfield > 10 }
                 let hazard_bp = training_injury_bp(directive.focus, directive.intensity, stam_raw, rested)
-                if rng.below(10_000) < hazard_bp {
+                if can_injure && rng.below(10_000) < hazard_bp {
                     let weeks = (1 + rng.below(4)).to_u8()
                     next_avail = .Injured { weeks_remaining: weeks }
                     new_injuries += 1
+                    if p.is_goalkeeper { avail_gks -= 1 } else { avail_outfield -= 1 }
                 }
 
                 if last_result != .NoMatch {
