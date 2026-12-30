@@ -54,3 +54,42 @@ pub service ManagerAgent {
 pub service TelemetrySink {
     fn emit_trial(event: TrialWideEvent);
 }
+
+/// Verified 20-club league dataset ready to seed 100-season CRN benchmark campaigns.
+pub struct VerifiedLeagueDataset {
+    pub name: str
+    pub content_hash: str
+    pub title_contender_club: sim.domain.ClubId
+    pub mid_table_push_club: sim.domain.ClubId
+    pub relegation_crisis_club: sim.domain.ClubId
+    pub clubs: Vec<sim.domain.VerifiedClub>
+    pub archetypes: [sim.rivals.ClubArchetype; 20]
+    pub market_listings: Vec<sim.season.MarketListing>
+}
+
+/// Resolves the managed club ID corresponding to a benchmark `ScenarioTier`.
+pub fn VerifiedLeagueDataset.club_for_tier(
+    ds: VerifiedLeagueDataset,
+    tier: ScenarioTier,
+) -> sim.domain.ClubId {
+    match tier {
+        .TitleContender => ds.title_contender_club
+        .MidTablePush => ds.mid_table_push_club
+        .RelegationCrisis => ds.relegation_crisis_club
+    }
+}
+
+/// Typed failures when loading or parsing a league dataset at the adapter boundary.
+@derive(Eq, Show)
+pub enum DatasetError {
+    Io { detail: str }
+    Malformed { detail: str }
+    WrongClubCount { got: u64 }
+    InvalidClub { club_id: u16, cause: sim.domain.ClubParseError }
+    UnknownTierClub { club_id: sim.domain.ClubId }
+}
+
+/// Narrow consumer-declared port for loading verified league datasets (host FS or MemFs in tests).
+pub service DatasetSource {
+    fn load_league(path: str) -> VerifiedLeagueDataset fails { DatasetError };
+}

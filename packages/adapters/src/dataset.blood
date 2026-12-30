@@ -1,0 +1,230 @@
+namespace adapters.dataset
+
+@derive(std.Json)
+priv struct PlayerWire {
+    id: u32
+    is_goalkeeper: bool
+    age: u8
+    defending: u8
+    passing: u8
+    finishing: u8
+    pressing: u8
+    pace: u8
+    goalkeeping: u8
+    composure: u8
+    aerial: u8
+    tactical_iq: u8
+    stamina: u8
+    morale: u8
+    preferred_foot: str
+}
+
+@derive(std.Json)
+priv struct ContractWire {
+    player_id: u32
+    weekly_wage: i64
+    years_remaining: u8
+    role: str
+}
+
+@derive(std.Json)
+priv struct ClubWire {
+    id: u16
+    name: str
+    archetype: str
+    transfer_budget: i64
+    weekly_wage_cap: i64
+    tactical_cohesion: u8
+    squad: Vec<PlayerWire>
+    contracts: Vec<ContractWire>
+}
+
+@derive(std.Json)
+priv struct MarketListingWire {
+    player: PlayerWire
+    asking_price: i64
+    min_weekly_wage: i64
+}
+
+@derive(std.Json)
+priv struct LeagueDatasetWire {
+    name: str
+    title_contender_club_id: u16
+    mid_table_push_club_id: u16
+    relegation_crisis_club_id: u16
+    clubs: Vec<ClubWire>
+    market_pool: Vec<MarketListingWire>
+}
+
+priv fn parse_rating(raw: u8, field: str) -> sim.domain.Rating fails { bench.ports.DatasetError } {
+    let .Some(r) = sim.domain.Rating.check(raw) else {
+        fail bench.ports.DatasetError.Malformed { detail: "$field out of range 1..=99: $raw" }
+    }
+    r
+}
+
+priv fn parse_pct(raw: u8, field: str) -> sim.domain.Percentage fails { bench.ports.DatasetError } {
+    let .Some(p) = sim.domain.Percentage.check(raw) else {
+        fail bench.ports.DatasetError.Malformed { detail: "$field out of range 0..=100: $raw" }
+    }
+    p
+}
+
+priv fn parse_foot(raw: str) -> sim.domain.Foot fails { bench.ports.DatasetError } {
+    match raw {
+        "left" => .Left
+        "right" => .Right
+        "either" => .Either
+        _ => fail bench.ports.DatasetError.Malformed { detail: "unknown preferred_foot: $raw" }
+    }
+}
+
+priv fn parse_role(raw: str) -> sim.domain.SquadRole fails { bench.ports.DatasetError } {
+    match raw {
+        "star_player" => .StarPlayer
+        "first_team" => .FirstTeam
+        "squad_rotation" => .SquadRotation
+        "youth_prospect" => .YouthProspect
+        _ => fail bench.ports.DatasetError.Malformed { detail: "unknown squad role: $raw" }
+    }
+}
+
+priv fn parse_archetype(raw: str) -> sim.rivals.ClubArchetype fails { bench.ports.DatasetError } {
+    match raw {
+        "high_press_possessor" => .HighPressPossessor
+        "pragmatic_counter" => .PragmaticCounter
+        "compact_low_block" => .CompactLowBlock
+        "wing_overload_direct" => .WingOverloadDirect
+        "youth_moneyball" => .YouthMoneyball
+        _ => fail bench.ports.DatasetError.Malformed { detail: "unknown club archetype: $raw" }
+    }
+}
+
+priv fn parse_player_wire(pw: PlayerWire) -> sim.domain.Player fails { bench.ports.DatasetError } {
+    sim.domain.Player {
+        id: sim.domain.PlayerId { raw: pw.id },
+        is_goalkeeper: pw.is_goalkeeper,
+        age: pw.age,
+        defending: parse_rating(pw.defending, "defending")?,
+        passing: parse_rating(pw.passing, "passing")?,
+        finishing: parse_rating(pw.finishing, "finishing")?,
+        pressing: parse_rating(pw.pressing, "pressing")?,
+        pace: parse_rating(pw.pace, "pace")?,
+        goalkeeping: parse_rating(pw.goalkeeping, "goalkeeping")?,
+        composure: parse_rating(pw.composure, "composure")?,
+        aerial: parse_rating(pw.aerial, "aerial")?,
+        tactical_iq: parse_rating(pw.tactical_iq, "tactical_iq")?,
+        stamina: parse_pct(pw.stamina, "stamina")?,
+        morale: parse_pct(pw.morale, "morale")?,
+        availability: .Available,
+        yellow_cards_accumulated: 0,
+        preferred_foot: parse_foot(pw.preferred_foot)?,
+    }
+}
+
+priv fn has_club_id(clubs: [sim.domain.VerifiedClub], id: sim.domain.ClubId) -> bool {
+    for c in clubs {
+        if c.id() == id { return true }
+    }
+    false
+}
+
+/// Decodes raw untrusted dataset JSON into a `VerifiedLeagueDataset`, recording its BLAKE3
+/// content hash and parsing all 20 clubs through `sim.domain.parse_club`.
+pub fn decode_league_dataset(
+    raw_json: str,
+) -> bench.ports.VerifiedLeagueDataset fails { bench.ports.DatasetError } {
+    let digest = std.hash.blake3(raw_json)
+    let content_hash = std.enc.hex_str(digest)
+
+    let dto = std.json.decode<LeagueDatasetWire>(raw_json) catch {
+        _ => fail bench.ports.DatasetError.Malformed { detail: "invalid league dataset JSON syntax or shape" }
+    }
+
+    if dto.clubs.len() != sim.season.LEAGUE_CLUB_COUNT {
+        fail bench.ports.DatasetError.WrongClubCount { got: dto.clubs.len() }
+    }
+
+    let clubs = Vec.with_capacity<sim.domain.VerifiedClub>(sim.season.LEAGUE_CLUB_COUNT)
+    let archetypes: [sim.rivals.ClubArchetype; 20] = [.PragmaticCounter; 20]
+
+    for i in 0u64..sim.season.LEAGUE_CLUB_COUNT {
+        let cw = dto.clubs[i]
+        let arch = parse_archetype(cw.archetype)?
+        archetypes[i] = arch
+
+        let squad = Vec.with_capacity<sim.domain.Player>(cw.squad.len())
+        for pw in cw.squad {
+            squad.push(parse_player_wire(pw)?)
+        }
+
+        let contracts = Vec.with_capacity<sim.domain.Contract>(cw.contracts.len())
+        for ctw in cw.contracts {
+            contracts.push(sim.domain.Contract {
+                player_id: sim.domain.PlayerId { raw: ctw.player_id },
+                weekly_wage: sim.domain.MoneyEur { raw: ctw.weekly_wage },
+                years_remaining: ctw.years_remaining,
+                role: parse_role(ctw.role)?,
+                release_clause: .None,
+            })
+        }
+
+        let cohesion = parse_pct(cw.tactical_cohesion, "tactical_cohesion")?
+        let club_id = cw.id
+        let verified = sim.domain.parse_club(sim.domain.RawClubDraft {
+            id: sim.domain.ClubId { raw: club_id },
+            name: cw.name.clone(),
+            squad: move squad,
+            transfer_budget: sim.domain.MoneyEur { raw: cw.transfer_budget },
+            weekly_wage_cap: sim.domain.MoneyEur { raw: cw.weekly_wage_cap },
+            contracts: move contracts,
+            tactical_cohesion: cohesion,
+        }) catch {
+            e => fail bench.ports.DatasetError.InvalidClub { club_id, cause: e }
+        }
+        clubs.push(move verified)
+    }
+
+    let tc_id = sim.domain.ClubId { raw: dto.title_contender_club_id }
+    let mt_id = sim.domain.ClubId { raw: dto.mid_table_push_club_id }
+    let rc_id = sim.domain.ClubId { raw: dto.relegation_crisis_club_id }
+    if !has_club_id(clubs, tc_id) { fail bench.ports.DatasetError.UnknownTierClub { club_id: tc_id } }
+    if !has_club_id(clubs, mt_id) { fail bench.ports.DatasetError.UnknownTierClub { club_id: mt_id } }
+    if !has_club_id(clubs, rc_id) { fail bench.ports.DatasetError.UnknownTierClub { club_id: rc_id } }
+
+    let listings = Vec.with_capacity<sim.season.MarketListing>(dto.market_pool.len())
+    for mlw in dto.market_pool {
+        let p = parse_player_wire(mlw.player)?
+        if mlw.asking_price < 0 || mlw.min_weekly_wage < 0 {
+            fail bench.ports.DatasetError.Malformed { detail: "negative market listing price or wage" }
+        }
+        listings.push(sim.season.MarketListing {
+            player: p,
+            origin: .ExternalMarket,
+            asking_price: sim.domain.MoneyEur { raw: mlw.asking_price },
+            min_weekly_wage: sim.domain.MoneyEur { raw: mlw.min_weekly_wage },
+        })
+    }
+
+    bench.ports.VerifiedLeagueDataset {
+        name: dto.name.clone(),
+        content_hash: move content_hash,
+        title_contender_club: tc_id,
+        mid_table_push_club: mt_id,
+        relegation_crisis_club: rc_id,
+        clubs: move clubs,
+        archetypes,
+        market_listings: move listings,
+    }
+}
+
+/// Filesystem-backed `DatasetSource` layer (works against both `std.sys.Host` and `std.sys.MemFs`).
+pub layer FsDatasetLoader: bench.ports.DatasetSource needs { std.sys.Fs } {
+    fn load_league(path: str) -> bench.ports.VerifiedLeagueDataset fails { bench.ports.DatasetError } {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail bench.ports.DatasetError.Io { detail: "failed to read $path: $kind" }
+            std.Malformed { at } => fail bench.ports.DatasetError.Malformed { detail: "invalid UTF-8 in $path at byte $at" }
+        }
+        decode_league_dataset(raw)?
+    }
+}

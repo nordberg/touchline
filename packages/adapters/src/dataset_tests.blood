@@ -1,0 +1,41 @@
+namespace adapters.dataset
+
+test "FsDatasetLoader loads datasets/euro_premier_v1.json under Host with all 20 clubs verified" {
+    provide { std.sys.Host, FsDatasetLoader } {
+        let ds = bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+        assert ds.name == "euro_premier_v1"
+        assert ds.content_hash.len() == 64
+        assert ds.clubs.len() == 20
+        assert ds.market_listings.len() == 20
+        assert ds.club_for_tier(.TitleContender) == sim.domain.ClubId { raw: 1 }
+        assert ds.club_for_tier(.MidTablePush) == sim.domain.ClubId { raw: 9 }
+        assert ds.club_for_tier(.RelegationCrisis) == sim.domain.ClubId { raw: 18 }
+
+        for club in ds.clubs {
+            assert club.squad_size() == 22
+            assert club.goalkeeper_count() >= 2
+            assert club.ledger_view().current_weekly_wages().raw <= club.ledger_view().weekly_wage_cap().raw
+        }
+    }
+}
+
+test "FsDatasetLoader works hermetically under MemFs and rejects malformed datasets" {
+    let raw_bytes = provide { std.sys.Host } {
+        std.sys.Fs.read("datasets/euro_premier_v1.json")?
+    }
+
+    provide { std.sys.MemFs, FsDatasetLoader } {
+        std.sys.Fs.make_dir_all("/mem")?
+        std.sys.Fs.write("/mem/euro_premier_v1.json", raw_bytes)?
+        let ds = bench.ports.DatasetSource.load_league("/mem/euro_premier_v1.json")?
+        assert ds.clubs.len() == 20
+        assert ds.content_hash.len() == 64
+
+        std.sys.Fs.write("/mem/bad.json", std.bytes.of_str("{\"clubs\": []}"))?
+        let bad = try bench.ports.DatasetSource.load_league("/mem/bad.json")
+        assert bad is .Err(bench.ports.DatasetError.Malformed { .. })
+
+        let missing = try bench.ports.DatasetSource.load_league("/mem/does_not_exist.json")
+        assert missing is .Err(bench.ports.DatasetError.Io { .. })
+    }
+}
