@@ -1,0 +1,43 @@
+namespace sim.rng
+
+/// Independent stochastic subsystems; each owns a disjoint family of keyed CRN streams so that a
+/// different draw count in one subsystem never desynchronizes another.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StreamDomain {
+    Fixture
+    TrainingInjury
+    TransferMarket
+    RivalDecision
+}
+
+/// Distinct odd 64-bit mixing multipliers, one per stream coordinate.
+/// Golden-ratio Weyl increment and the two SplitMix64/Stafford "Mix13" finalizer constants.
+priv const TRIAL_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15
+priv const DOMAIN_GAMMA: u64 = 0xBF58_476D_1CE4_E5B9
+priv const ENTITY_GAMMA: u64 = 0x94D0_49BB_1331_11EB
+
+priv fn domain_tag(domain: StreamDomain) -> u64 {
+    match domain {
+        .Fixture => 1
+        .TrainingInjury => 2
+        .TransferMarket => 3
+        .RivalDecision => 4
+    }
+}
+
+/// Derives the reproducible PRNG stream for one `(seed, trial_index, domain, entity_key)` coordinate.
+/// Each coordinate is multiplied by its own odd constant and folded through a full SplitMix64
+/// finalizer before the next is absorbed, so every stage is a bijection of the previous state:
+/// streams sharing a prefix but differing in any later coordinate can never collide.
+@overflow(wrap)
+pub fn derive_stream(
+    seed: sim.domain.SeasonSeed,
+    trial_index: u32,
+    domain: StreamDomain,
+    entity_key: u64,
+) -> std.rand.Rng {
+    let trial_state = std.rand.splitmix_mix(seed.raw ^ (trial_index.to_u64() * TRIAL_GAMMA))
+    let domain_state = std.rand.splitmix_mix(trial_state ^ (domain_tag(domain) * DOMAIN_GAMMA))
+    let entity_state = std.rand.splitmix_mix(domain_state ^ (entity_key * ENTITY_GAMMA))
+    std.rand.seeded(entity_state)
+}

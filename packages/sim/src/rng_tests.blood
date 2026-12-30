@@ -1,0 +1,61 @@
+namespace sim.rng
+
+@derive(Copy, Eq, Hash, Show)
+priv struct StreamCoordinate {
+    trial_index: u32
+    domain: StreamDomain
+    entity_key: u64
+}
+
+priv fn draw_domain(mut tape: std.Tape) -> StreamDomain {
+    match tape.pick(4) {
+        0 => .Fixture
+        1 => .TrainingInjury
+        2 => .TransferMarket
+        _ => .RivalDecision
+    }
+}
+
+test "derive_stream is a pure function of its coordinate" (seed: u64, mut tape: std.Tape) {
+    let master = sim.domain.SeasonSeed { raw: seed ^ tape.pick_any() }
+    let trial = tape.pick(100).to_u32()
+    let domain = draw_domain(mut tape)
+    let key = tape.pick_any()
+    let a = derive_stream(master, trial, domain, key)
+    let b = derive_stream(master, trial, domain, key)
+    assert a == b
+    for _ in 0..16 {
+        assert a.next() == b.next()
+    }
+}
+
+test "fixture RNG delegates to the Fixture stream domain keyed by fixture id" (seed: u64, mut tape: std.Tape) {
+    let master = sim.domain.SeasonSeed { raw: seed ^ tape.pick_any() }
+    let trial = tape.pick(100).to_u32()
+    let fixture = sim.domain.FixtureId { raw: tape.pick(380).to_u16() }
+    let via_engine = sim.match_engine.derive_fixture_rng(master, trial, fixture)
+    let via_hierarchy = derive_stream(master, trial, .Fixture, fixture.raw.to_u64())
+    assert via_engine == via_hierarchy
+    let other_domain = derive_stream(master, trial, .TrainingInjury, fixture.raw.to_u64())
+    assert via_engine.next() != other_domain.next()
+}
+
+test "1,000 distinct sampled coordinates produce 1,000 distinct stream heads" (seed: u64, mut tape: std.Tape) {
+    let master = sim.domain.SeasonSeed { raw: seed ^ tape.pick_any() }
+    let coordinates = Set.new<StreamCoordinate>()
+    let heads = Set.new<u64>()
+    let entity_space = if tape.pick(2) == 0 { 400u64 } else { std.u64.MAX }
+    loop (sampled: u64 = 0) {
+        if sampled == 1_000 { break }
+        let coordinate = StreamCoordinate {
+            trial_index: tape.pick(100).to_u32(),
+            domain: draw_domain(mut tape),
+            entity_key: tape.pick(entity_space),
+        }
+        if !coordinates.insert(coordinate) { continue(sampled) }
+        let rng = derive_stream(master, coordinate.trial_index, coordinate.domain, coordinate.entity_key)
+        assert heads.insert(rng.next())
+        continue(sampled + 1)
+    }
+    assert heads.len() == 1_000
+}

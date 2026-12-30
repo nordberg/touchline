@@ -17,16 +17,12 @@ pub struct MatchSummary {
 /// Derives an isolated, reproducible PRNG stream for a specific `(seed, trial_index, fixture_id)`
 /// tuple so Common Random Numbers (CRN) remain aligned across models even when earlier agent
 /// choices consume different draws elsewhere in the season.
-@overflow(wrap)
 pub fn derive_fixture_rng(
     seed: sim.domain.SeasonSeed,
     trial_index: u32,
     fixture_id: sim.domain.FixtureId,
 ) -> std.rand.Rng {
-    let mixed_trial = trial_index.to_u64() * 0x9E37_79B9_7F4A_7C15u64
-    let mixed_fixture = fixture_id.raw.to_u64() * 0xBF58_476D_1CE4_E5B9u64
-    let combined = std.rand.splitmix_mix(seed.raw ^ mixed_trial ^ mixed_fixture)
-    std.rand.seeded(combined)
+    sim.rng.derive_stream(seed, trial_index, .Fixture, fixture_id.raw.to_u64())
 }
 
 priv fn press_tempo_bonus(press: sim.tactics.PressRegime) -> u32 {
