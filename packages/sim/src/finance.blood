@@ -1,0 +1,220 @@
+namespace sim.domain
+
+/// Fixed-point probability or rate in basis points (`10_000 == 100.00%`).
+pub type BasisPoints = u16 where self <= 10_000
+
+/// One whole basis-point scale (`100.00%`).
+pub const BASIS_POINTS_ONE: u64 = 10_000
+
+/// Largest money amount a ledger accepts at its boundary (EUR 10 trillion).
+/// Keeps every sum of 20 club budgets plus in-flight transfer funds far below `i64` overflow.
+pub const MAX_LEDGER_EUR: i64 = 10_000_000_000_000
+
+/// Scales `value` by a basis-point factor using pure integer math, truncating toward zero.
+/// The result never exceeds `value` because `bp <= 10_000`.
+pub fn scale_bp(value: u32, bp: BasisPoints) -> u32 {
+    let raw: u16 = bp
+    ((value.to_u64() * raw.to_u64()) / BASIS_POINTS_ONE).to_u32()
+}
+
+/// Whole-euro currency amount; all club finance runs on integer `i64` euros (zero floating point).
+@derive(Copy, Eq, Ord, Show)
+pub struct MoneyEur {
+    pub raw: i64
+}
+
+/// Zero euros.
+pub fn MoneyEur.zero() -> MoneyEur {
+    MoneyEur { raw: 0 }
+}
+
+/// Dressing-room status promised in a contract; drives playing-time morale expectations.
+@derive(Copy, Eq, Show)
+pub enum SquadRole {
+    StarPlayer
+    FirstTeam
+    SquadRotation
+    YouthProspect
+}
+
+/// Authoritative employment record for one registered player.
+@derive(Copy, Eq, Show)
+pub struct Contract {
+    pub player_id: PlayerId
+    pub weekly_wage: MoneyEur
+    pub years_remaining: u8
+    pub role: SquadRole
+    pub release_clause: Option<MoneyEur>
+}
+
+/// Typed failures for every ledger transition. A failed transition leaves the ledger untouched.
+@derive(Copy, Eq, Show)
+pub enum FinanceError {
+    NegativeAmount { amount: MoneyEur }
+    AmountOutOfRange { amount: MoneyEur }
+    InsufficientTransferBudget { requested: MoneyEur, available: MoneyEur }
+    WageCapExceeded { projected: MoneyEur, cap: MoneyEur }
+    DuplicateContract { player_id: PlayerId }
+    NoSuchContract { player_id: PlayerId }
+}
+
+/// Club finances sealed to `sim.domain`. Invariants hold after construction and every transition:
+/// 1. `transfer_budget.raw >= 0`.
+/// 2. `current_weekly_wages() <= weekly_wage_cap` (wages are always summed from `contracts`, never cached).
+/// 3. At most one contract per `PlayerId`, each with a non-negative wage.
+pub struct FinancialLedger {
+    priv transfer_budget: MoneyEur
+    priv weekly_wage_cap: MoneyEur
+    priv contracts: Vec<Contract>
+}
+
+/// Transfer fee debited from a buyer and in flight to its destination.
+/// `linear` so currency can never silently vanish: it must be deposited into a seller ledger
+/// (`deposit_transfer_funds`) or explicitly paid out of the league economy (`pay_out_of_league`).
+pub linear struct TransferFunds {
+    priv amount: MoneyEur
+}
+
+/// The amount carried by an in-flight transfer payment.
+pub fn TransferFunds.amount(funds: TransferFunds) -> MoneyEur {
+    funds.amount
+}
+
+priv fn ensure_amount_in_range(amount: MoneyEur) fails { FinanceError } {
+    if amount.raw < 0 {
+        fail FinanceError.NegativeAmount { amount }
+    }
+    if amount.raw > MAX_LEDGER_EUR {
+        fail FinanceError.AmountOutOfRange { amount }
+    }
+}
+
+priv fn sum_wages(contracts: [Contract]) -> MoneyEur {
+    let total: i64 = 0
+    for c in contracts {
+        total += c.weekly_wage.raw
+    }
+    MoneyEur { raw: total }
+}
+
+priv fn holds_contract(contracts: [Contract], player_id: PlayerId) -> bool {
+    for c in contracts {
+        if c.player_id == player_id { return true }
+    }
+    false
+}
+
+/// Opens a ledger from untrusted opening balances, enforcing every ledger invariant once.
+pub fn FinancialLedger.open(
+    transfer_budget: MoneyEur,
+    weekly_wage_cap: MoneyEur,
+    move contracts: Vec<Contract>,
+) -> FinancialLedger fails { FinanceError } {
+    ensure_amount_in_range(transfer_budget)?
+    ensure_amount_in_range(weekly_wage_cap)?
+    let seen = Set.new<PlayerId>()
+    let wages: i64 = 0
+    for c in contracts {
+        ensure_amount_in_range(c.weekly_wage)?
+        if !seen.insert(c.player_id) {
+            fail FinanceError.DuplicateContract { player_id: c.player_id }
+        }
+        // `wages <= cap` holds here, so `cap - wages` cannot overflow.
+        if c.weekly_wage.raw > weekly_wage_cap.raw - wages {
+            fail FinanceError.WageCapExceeded {
+                projected: MoneyEur { raw: wages + c.weekly_wage.raw },
+                cap: weekly_wage_cap,
+            }
+        }
+        wages += c.weekly_wage.raw
+    }
+    FinancialLedger { transfer_budget, weekly_wage_cap, contracts: move contracts }
+}
+
+/// Remaining transfer budget (always non-negative).
+pub fn FinancialLedger.transfer_budget(ledger: FinancialLedger) -> MoneyEur {
+    ledger.transfer_budget
+}
+
+/// Weekly wage ceiling the club may never exceed.
+pub fn FinancialLedger.weekly_wage_cap(ledger: FinancialLedger) -> MoneyEur {
+    ledger.weekly_wage_cap
+}
+
+/// Read-only view of every registered contract.
+pub fn FinancialLedger.contracts_view(ledger: FinancialLedger) -> [Contract] {
+    ledger.contracts
+}
+
+/// Total weekly wage bill, derived on read from the authoritative contract list.
+pub fn FinancialLedger.current_weekly_wages(ledger: FinancialLedger) -> MoneyEur {
+    sum_wages(ledger.contracts)
+}
+
+/// Unused weekly wage capacity (`cap - wages`, always non-negative).
+pub fn FinancialLedger.wage_headroom(ledger: FinancialLedger) -> MoneyEur {
+    MoneyEur { raw: ledger.weekly_wage_cap.raw - sum_wages(ledger.contracts).raw }
+}
+
+/// The contract registered for `player_id`, if any.
+pub fn FinancialLedger.contract_for(ledger: FinancialLedger, player_id: PlayerId) -> Option<Contract> {
+    for c in ledger.contracts {
+        if c.player_id == player_id { return .Some(c) }
+    }
+    .None
+}
+
+/// Atomically debits `fee` from the transfer budget and registers `incoming` as a new contract,
+/// returning the debited fee as an in-flight `TransferFunds` proof token.
+/// Fails without mutating the ledger when the fee or wage is negative or out of range, the budget is
+/// insufficient, the player already holds a contract, or the new wage bill would exceed the cap.
+pub fn reserve_transfer_funds(
+    mut ledger: FinancialLedger,
+    fee: MoneyEur,
+    incoming: Contract,
+) -> TransferFunds fails { FinanceError } {
+    ensure_amount_in_range(fee)?
+    ensure_amount_in_range(incoming.weekly_wage)?
+    if fee.raw > ledger.transfer_budget.raw {
+        fail FinanceError.InsufficientTransferBudget { requested: fee, available: ledger.transfer_budget }
+    }
+    if holds_contract(ledger.contracts, incoming.player_id) {
+        fail FinanceError.DuplicateContract { player_id: incoming.player_id }
+    }
+    let wages = sum_wages(ledger.contracts)
+    if incoming.weekly_wage.raw > ledger.weekly_wage_cap.raw - wages.raw {
+        fail FinanceError.WageCapExceeded {
+            projected: MoneyEur { raw: wages.raw + incoming.weekly_wage.raw },
+            cap: ledger.weekly_wage_cap,
+        }
+    }
+    ledger.transfer_budget = MoneyEur { raw: ledger.transfer_budget.raw - fee.raw }
+    ledger.contracts.push(incoming)
+    TransferFunds { amount: fee }
+}
+
+/// Credits an in-flight transfer payment to the receiving club's budget, consuming the token.
+pub fn deposit_transfer_funds(mut ledger: FinancialLedger, move funds: TransferFunds) {
+    let TransferFunds { amount } = funds
+    ledger.transfer_budget = MoneyEur { raw: ledger.transfer_budget.raw + amount.raw }
+}
+
+/// Consumes a payment that leaves the league economy (free agents, foreign clubs, agent fees),
+/// returning the amount so callers can account for it explicitly.
+pub fn pay_out_of_league(move funds: TransferFunds) -> MoneyEur {
+    let TransferFunds { amount } = funds
+    amount
+}
+
+/// Removes and returns the contract held by `player_id` (sale, release, or expiry).
+/// Removing a contract only lowers the wage bill, so every invariant is preserved.
+pub fn release_contract(mut ledger: FinancialLedger, player_id: PlayerId) -> Contract fails { FinanceError } {
+    for i in 0..ledger.contracts.len() {
+        if ledger.contracts[i].player_id == player_id {
+            return ledger.contracts.remove_copy(i) catch {
+                std.NotFound => fail FinanceError.NoSuchContract { player_id }
+            }
+        }
+    }
+    fail FinanceError.NoSuchContract { player_id }
+}

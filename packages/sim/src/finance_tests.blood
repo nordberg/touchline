@@ -1,0 +1,172 @@
+namespace sim.domain
+
+priv fn wage_contract(raw_id: u32, wage: i64) -> Contract {
+    Contract {
+        player_id: PlayerId { raw: raw_id },
+        weekly_wage: MoneyEur { raw: wage },
+        years_remaining: 3,
+        role: .FirstTeam,
+        release_clause: .None,
+    }
+}
+
+priv fn assert_ledger_invariants(ledger: FinancialLedger) {
+    assert ledger.transfer_budget().raw >= 0
+    assert ledger.current_weekly_wages().raw <= ledger.weekly_wage_cap().raw
+    assert ledger.wage_headroom().raw >= 0
+    let seen = Set.new<PlayerId>()
+    for c in ledger.contracts_view() {
+        assert c.weekly_wage.raw >= 0
+        assert seen.insert(c.player_id)
+    }
+}
+
+/// Moves the contract at `pick` from `seller` to `buyer` for `fee` at a renegotiated `wage`.
+/// Returns whether the transfer cleared; a rejected bid must leave both ledgers untouched.
+priv fn attempt_transfer(
+    mut buyer: FinancialLedger,
+    mut seller: FinancialLedger,
+    pick: u64,
+    fee: i64,
+    wage: i64,
+) -> bool fails { FinanceError } {
+    let count = seller.contracts_view().len()
+    if count == 0 { return false }
+    let moving = seller.contracts_view()[pick % count]
+    let predicted_ok = fee <= buyer.transfer_budget().raw && wage <= buyer.wage_headroom().raw
+    let incoming = Contract { weekly_wage: MoneyEur { raw: wage }, ..moving }
+    let buyer_budget_before = buyer.transfer_budget()
+    let buyer_contracts_before = buyer.contracts_view().len()
+    match move (try reserve_transfer_funds(mut buyer, MoneyEur { raw: fee }, incoming)) {
+        .Ok(funds) => {
+            assert predicted_ok
+            deposit_transfer_funds(mut seller, move funds)
+            let released = release_contract(mut seller, moving.player_id)?
+            assert released == moving
+            true
+        }
+        .Err(_) => {
+            assert !predicted_ok
+            assert buyer.transfer_budget() == buyer_budget_before
+            assert buyer.contracts_view().len() == buyer_contracts_before
+            false
+        }
+    }
+}
+
+priv fn sign_free_agent(mut ledger: FinancialLedger, fee: MoneyEur, incoming: Contract) -> MoneyEur fails { FinanceError } {
+    pay_out_of_league(reserve_transfer_funds(mut ledger, fee, incoming)?)
+}
+
+priv fn release_picked(mut ledger: FinancialLedger, pick: u64) fails { FinanceError } {
+    let count = ledger.contracts_view().len()
+    if count == 0 { return }
+    let id = ledger.contracts_view()[pick % count].player_id
+    let wages_before = ledger.current_weekly_wages()
+    let gone = release_contract(mut ledger, id)?
+    assert ledger.current_weekly_wages().raw == wages_before.raw - gone.weekly_wage.raw
+}
+
+test "scale_bp is bounded by its input, exact at 100%, and monotone in basis points" (seed: u64, mut tape: std.Tape) {
+    let value = tape.pick_any().to_u32()
+    let lo_raw = tape.pick(10_001).to_u16()
+    let hi_raw = lo_raw + (tape.pick(10_001 - lo_raw.to_u64())).to_u16()
+    let lo = BasisPoints(lo_raw)
+    let hi = BasisPoints(hi_raw)
+    assert scale_bp(value, lo) <= scale_bp(value, hi)
+    assert scale_bp(value, hi) <= value
+    assert scale_bp(value, BasisPoints(10_000)) == value
+    assert scale_bp(value, BasisPoints(0)) == 0
+}
+
+test "FinancialLedger.open rejects duplicate contracts, over-cap wage bills, and negative balances" {
+    let dup = try FinancialLedger.open(MoneyEur { raw: 1_000 }, MoneyEur { raw: 500 }, [wage_contract(7, 100), wage_contract(7, 100)])
+    assert dup is .Err(FinanceError.DuplicateContract { player_id: PlayerId { raw: 7 } })
+
+    let over = try FinancialLedger.open(MoneyEur { raw: 1_000 }, MoneyEur { raw: 250 }, [wage_contract(1, 200), wage_contract(2, 100)])
+    assert over is .Err(FinanceError.WageCapExceeded { .. })
+
+    let neg = try FinancialLedger.open(MoneyEur { raw: -1 }, MoneyEur { raw: 250 }, [])
+    assert neg is .Err(FinanceError.NegativeAmount { amount: MoneyEur { raw: -1 } })
+
+    let ok = FinancialLedger.open(MoneyEur { raw: 1_000 }, MoneyEur { raw: 300 }, [wage_contract(1, 200), wage_contract(2, 100)])?
+    assert ok.current_weekly_wages() == MoneyEur { raw: 300 }
+    assert ok.wage_headroom() == MoneyEur.zero()
+}
+
+test "reserve_transfer_funds rejects insufficient budget, wage-cap breaches, and negative fees without mutating" {
+    let ledger = FinancialLedger.open(MoneyEur { raw: 1_000 }, MoneyEur { raw: 300 }, [wage_contract(1, 200)])?
+
+    let broke = try sign_free_agent(mut ledger, MoneyEur { raw: 1_001 }, wage_contract(2, 10))
+    assert broke is .Err(FinanceError.InsufficientTransferBudget { .. })
+
+    let capped = try sign_free_agent(mut ledger, MoneyEur { raw: 10 }, wage_contract(2, 101))
+    assert capped is .Err(FinanceError.WageCapExceeded { .. })
+
+    let negative = try sign_free_agent(mut ledger, MoneyEur { raw: -5 }, wage_contract(2, 10))
+    assert negative is .Err(FinanceError.NegativeAmount { .. })
+
+    let duplicate = try sign_free_agent(mut ledger, MoneyEur { raw: 0 }, wage_contract(1, 10))
+    assert duplicate is .Err(FinanceError.DuplicateContract { .. })
+
+    assert ledger.transfer_budget() == MoneyEur { raw: 1_000 }
+    assert ledger.contracts_view().len() == 1
+
+    let paid = sign_free_agent(mut ledger, MoneyEur { raw: 1_000 }, wage_contract(2, 100))?
+    assert paid == MoneyEur { raw: 1_000 }
+    assert ledger.transfer_budget() == MoneyEur.zero()
+    assert ledger.current_weekly_wages() == MoneyEur { raw: 300 }
+}
+
+test "release_contract frees wage headroom and rejects unknown players" {
+    let ledger = FinancialLedger.open(MoneyEur { raw: 0 }, MoneyEur { raw: 300 }, [wage_contract(1, 200), wage_contract(2, 50)])?
+    let gone = release_contract(mut ledger, PlayerId { raw: 1 })?
+    assert gone.weekly_wage == MoneyEur { raw: 200 }
+    assert ledger.wage_headroom() == MoneyEur { raw: 250 }
+    assert ledger.contract_for(PlayerId { raw: 1 }).is_none()
+    let missing = try release_contract(mut ledger, PlayerId { raw: 1 })
+    assert missing is .Err(FinanceError.NoSuchContract { player_id: PlayerId { raw: 1 } })
+}
+
+test "random transfers, signings, and releases conserve league money and keep non-negative slack" (seed: u64, mut tape: std.Tape) {
+    let a_contracts: Vec<Contract> = []
+    let b_contracts: Vec<Contract> = []
+    for i in 0u32..6u32 {
+        a_contracts.push(wage_contract(100 + i, 20_000))
+        b_contracts.push(wage_contract(200 + i, 20_000))
+    }
+    let a = FinancialLedger.open(MoneyEur { raw: tape.uint_span(0, 60_000_000).to_i64() }, MoneyEur { raw: tape.uint_span(120_000, 400_000).to_i64() }, move a_contracts)?
+    let b = FinancialLedger.open(MoneyEur { raw: tape.uint_span(0, 60_000_000).to_i64() }, MoneyEur { raw: tape.uint_span(120_000, 400_000).to_i64() }, move b_contracts)?
+    let league_money = a.transfer_budget().raw + b.transfer_budget().raw
+    let next_free_agent: u32 = 1_000
+
+    let steps = tape.pick(48)
+    for _ in 0..steps {
+        let op = tape.pick(5)
+        let fee = tape.uint_span(0, 30_000_000).to_i64()
+        let wage = tape.uint_span(0, 150_000).to_i64()
+        let pick = tape.pick(64)
+        if op == 0 {
+            let _ = attempt_transfer(mut a, mut b, pick, fee, wage)?
+        } else if op == 1 {
+            let _ = attempt_transfer(mut b, mut a, pick, fee, wage)?
+        } else if op == 2 {
+            let predicted_ok = fee <= a.transfer_budget().raw && wage <= a.wage_headroom().raw
+            match move (try reserve_transfer_funds(mut a, MoneyEur { raw: fee }, wage_contract(next_free_agent, wage))) {
+                .Ok(funds) => {
+                    assert predicted_ok
+                    league_money -= pay_out_of_league(move funds).raw
+                }
+                .Err(_) => assert !predicted_ok
+            }
+            next_free_agent += 1
+        } else if op == 3 {
+            release_picked(mut a, pick)?
+        } else {
+            release_picked(mut b, pick)?
+        }
+        assert_ledger_invariants(a)
+        assert_ledger_invariants(b)
+        assert a.transfer_budget().raw + b.transfer_budget().raw == league_money
+    }
+}
