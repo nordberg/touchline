@@ -1,0 +1,309 @@
+namespace bench.campaign
+
+priv fn find_club_in_slice(
+    clubs: [sim.domain.VerifiedClub],
+    target: sim.domain.ClubId,
+) -> Option<u64> {
+    for i in 0..clubs.len() {
+        if clubs[i].id() == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_round_fixture_for_club(
+    schedule: [sim.season.Fixture],
+    round: u8,
+    club_id: sim.domain.ClubId,
+) -> Option<sim.season.Fixture> {
+    let base = (round.to_u64() - 1) * sim.season.FIXTURES_PER_ROUND
+    for m in 0u64..sim.season.FIXTURES_PER_ROUND {
+        let fx = schedule[base + m]
+        if fx.home == club_id || fx.away == club_id {
+            return .Some(fx)
+        }
+    }
+    .None
+}
+
+priv fn clone_listings(listings: [sim.season.MarketListing]) -> Vec<sim.season.MarketListing> {
+    let out = Vec.with_capacity<sim.season.MarketListing>(listings.len())
+    for l in listings {
+        out.push(l)
+    }
+    out
+}
+
+/// Fail-closed emergency fallback plan used when `ManagerAgent.submit_match_plan` returns an error:
+/// selects a legal lowest-morale XI with zero touchline triggers so parse failures incur a real
+/// sporting penalty without trapping the benchmark campaign.
+priv fn emergency_assistant_plan(
+    squad: [sim.domain.Player],
+) -> Option<sim.tactics.VerifiedMatchPlan> {
+    let gk_opt: Option<sim.domain.PlayerId> = .None
+    let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    let default_zone = sim.domain.PitchZone { row: 1, channel: 2 }
+
+    // Sort available outfielders by ascending morale so emergency fallback is deliberately suboptimal.
+    let candidates: Vec<sim.domain.Player> = []
+    for p in squad {
+        if !(p.availability is .Available) { continue }
+        if p.is_goalkeeper && gk_opt.is_none() {
+            gk_opt = .Some(p.id)
+        } else {
+            candidates.push(p)
+        }
+    }
+    let .Some(gk_id) = gk_opt else { return .None }
+
+    candidates.sort_by { a, b =>
+        let ma: u8 = a.morale
+        let mb: u8 = b.morale
+        if ma != mb { ma.cmp(mb) } else { a.id.raw.cmp(b.id.raw) }
+    }
+
+    let limit = std.num.min(candidates.len(), 10u64)
+    for i in 0u64..limit {
+        outfield.push(sim.domain.OutfieldSlot {
+            player_id: candidates[i].id,
+            zone: default_zone,
+            role: .BoxToBox,
+        })
+    }
+
+    let draft = sim.tactics.RawMatchPlanDraft {
+        lineup: sim.domain.RawLineupDraft {
+            goalkeeper: gk_id,
+            outfield: move outfield,
+            bench: [],
+        },
+        profile: sim.tactics.TacticalProfile {
+            press: .LowBlock,
+            progression: .BalancedBuild,
+            focus: .BalancedWidth,
+        },
+        rules: [],
+    }
+    (try sim.tactics.parse_match_plan(squad, move draft)).ok()
+}
+
+priv fn safe_fallback_directive(club: sim.domain.VerifiedClub) -> Option<sim.season.VerifiedWeeklyDirective> {
+    (try sim.season.parse_weekly_directive(
+        club,
+        sim.season.RawWeeklyDirective {
+            focus: .ActiveRecovery,
+            intensity: .Low,
+            rested_players: [],
+        },
+    )).ok()
+}
+
+priv fn club_availability_bp(club: sim.domain.VerifiedClub) -> u64 {
+    let total = club.squad_size()
+    if total == 0 { return 10_000 }
+    let avail: u64 = 0
+    for p in club.squad_view() {
+        if p.availability is .Available {
+            avail += 1
+        }
+    }
+    (avail * 10_000) / total
+}
+
+/// Executes one complete 38-round season trial (`SummerWindow` -> `MatchWeek 1..19` ->
+/// `WinterWindow` -> `MatchWeek 20..38` -> `Completed`) for `managed_club` driven by
+/// `ManagerAgent`, applying fail-closed fallback penalties on `AgentError`, tallying causal
+/// attribution counters, and emitting one canonical `TrialWideEvent`.
+pub fn run_full_season_trial(
+    model_id: str,
+    tier: bench.ports.ScenarioTier,
+    master_seed: sim.domain.SeasonSeed,
+    trial_index: u32,
+    dataset: bench.ports.VerifiedLeagueDataset,
+) -> bench.ports.TrialWideEvent needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } fails { sim.season.SeasonError } {
+    let managed_club = dataset.club_for_tier(tier)
+
+    let clubs_copy = Vec.with_capacity<sim.domain.VerifiedClub>(dataset.clubs.len())
+    for c in dataset.clubs {
+        clubs_copy.push(c.clone())
+    }
+    let initial_budget: i64 = if find_club_in_slice(clubs_copy, managed_club) is .Some(idx) {
+        clubs_copy[idx].ledger_view().transfer_budget().raw
+    } else {
+        0
+    }
+
+    let market = sim.season.TransferMarketPool.new(clone_listings(dataset.market_listings))
+    let state = sim.season.SeasonState.init(
+        move clubs_copy,
+        dataset.archetypes,
+        move market,
+        master_seed,
+        trial_index,
+    )?
+
+    let xg_for: u32 = 0
+    let xg_against: u32 = 0
+    let triggers_fired: u32 = 0
+    let schema_rejections: u32 = 0
+    let late_avail_sum: u64 = 0
+    let late_avail_samples: u64 = 0
+
+    let neutral_profile = sim.tactics.TacticalProfile {
+        press: .MidBlock,
+        progression: .BalancedBuild,
+        focus: .BalancedWidth,
+    }
+
+    loop (step_guard: u64 = 0) {
+        if step_guard >= 64 { break }
+        match state.phase() {
+            .SummerWindow { .. } | .WinterWindow { .. } => {
+                let orders: Vec<sim.season.VerifiedTransferOrder> =
+                    if find_club_in_slice(state.clubs_view(), managed_club) is .Some(c_idx) {
+                        let ctx = bench.ports.TransferContext {
+                            trial_index,
+                            phase: state.phase(),
+                            club: state.clubs_view()[c_idx].clone(),
+                            listings: clone_listings(state.market_view().listings_view()),
+                        }
+                        match try bench.ports.ManagerAgent.plan_transfer_week(ctx) {
+                            .Ok(v) => v
+                            .Err(_) => {
+                                schema_rejections += 1
+                                []
+                            }
+                        }
+                    } else {
+                        []
+                    }
+                let _ = sim.season.step_transfer_week(mut state, .Some(managed_club), orders)?
+                continue(step_guard + 1)
+            }
+            .MatchWeek { round } => {
+                let load: sim.rivals.ScheduleLoad = if round % 5 == 0 { .Congested } else { .Normal }
+                let maybe_dir: Option<sim.season.VerifiedWeeklyDirective> = .None
+                let maybe_plan: Option<sim.tactics.VerifiedMatchPlan> = .None
+
+                if find_club_in_slice(state.clubs_view(), managed_club) is .Some(c_idx) {
+                    let club_snap = state.clubs_view()[c_idx].clone()
+                    if round >= 25 {
+                        late_avail_sum += club_availability_bp(club_snap)
+                        late_avail_samples += 1
+                    }
+
+                    let t_ctx = bench.ports.TrainingContext {
+                        trial_index,
+                        round,
+                        load,
+                        club: club_snap.clone(),
+                    }
+                    maybe_dir = match try bench.ports.ManagerAgent.plan_training_week(t_ctx) {
+                        .Ok(d) => .Some(move d)
+                        .Err(_) => {
+                            schema_rejections += 1
+                            safe_fallback_directive(club_snap)
+                        }
+                    }
+
+                    if find_round_fixture_for_club(state.schedule_view(), round, managed_club) is .Some(fx) {
+                        let is_home = fx.home == managed_club
+                        let opponent_club = if is_home { fx.away } else { fx.home }
+                        let opp_press: sim.tactics.PressRegime =
+                            if find_club_in_slice(state.clubs_view(), opponent_club) is .Some(o_idx) {
+                                sim.rivals.archetype_profile(dataset.archetypes[o_idx], neutral_profile).press
+                            } else {
+                                .MidBlock
+                            }
+
+                        let m_ctx = bench.ports.MatchContext {
+                            trial_index,
+                            fixture_id: fx.id,
+                            managed_club,
+                            opponent_club,
+                            is_home,
+                            squad: club_snap.squad_view().to_vec(),
+                            opponent_last_press: opp_press,
+                        }
+                        maybe_plan = match try bench.ports.ManagerAgent.submit_match_plan(m_ctx) {
+                            .Ok(p) => .Some(move p)
+                            .Err(_) => {
+                                schema_rejections += 1
+                                emergency_assistant_plan(club_snap.squad_view())
+                            }
+                        }
+                    }
+                }
+
+                let round_report = sim.season.step_match_week(
+                    mut state,
+                    .Some(managed_club),
+                    maybe_dir,
+                    maybe_plan,
+                )?
+
+                if find_round_fixture_for_club(state.schedule_view(), round, managed_club) is .Some(fx) {
+                    for s in round_report.match_summaries {
+                        if s.fixture_id == fx.id {
+                            if fx.home == managed_club {
+                                xg_for += s.home_xg_milli
+                                xg_against += s.away_xg_milli
+                                triggers_fired += s.home_triggers_fired.to_u32()
+                            } else {
+                                xg_for += s.away_xg_milli
+                                xg_against += s.home_xg_milli
+                                triggers_fired += s.away_triggers_fired.to_u32()
+                            }
+                        }
+                    }
+                }
+                continue(step_guard + 1)
+            }
+            .Completed => break
+        }
+    }
+
+    let final_budget: i64 = if find_club_in_slice(state.clubs_view(), managed_club) is .Some(idx) {
+        state.clubs_view()[idx].ledger_view().transfer_budget().raw
+    } else {
+        initial_budget
+    }
+    let net_transfer_spend_eur = initial_budget - final_budget
+
+    let table = state.ranked_table()
+    let final_rank: u8 = 20
+    let points: u16 = 0
+    let goal_difference: i32 = 0
+    for i in 0u64..sim.season.LEAGUE_CLUB_COUNT {
+        if table[i].club_id == managed_club {
+            final_rank = (i + 1).to_u8()
+            points = table[i].points()
+            goal_difference = table[i].goal_difference()
+            break
+        }
+    }
+
+    let late_avail_bp: u16 = if late_avail_samples == 0 {
+        10_000
+    } else {
+        (late_avail_sum / late_avail_samples).to_u16()
+    }
+
+    let event = bench.ports.TrialWideEvent {
+        model_id: model_id.clone(),
+        tier,
+        master_seed: master_seed.raw,
+        trial_index,
+        final_rank,
+        points,
+        goal_difference,
+        xg_for_milli: xg_for,
+        xg_against_milli: xg_against,
+        triggers_fired,
+        schema_rejections,
+        net_transfer_spend_eur,
+        late_season_availability_bp: late_avail_bp,
+        elapsed_micros: 0,
+    }
+    bench.ports.TelemetrySink.emit_trial(event)
+    event
+}

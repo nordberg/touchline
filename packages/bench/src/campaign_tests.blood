@@ -88,10 +88,27 @@ priv fn build_default_plan(squad: [sim.domain.Player]) -> sim.tactics.VerifiedMa
 }
 
 priv layer StubHighPressAgent: bench.ports.ManagerAgent {
+    fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        []
+    }
+
+    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+        sim.season.parse_weekly_directive(
+            ctx.club,
+            sim.season.RawWeeklyDirective { focus: .TacticalCohesion, intensity: .Standard, rested_players: [] },
+        ) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+    }
+
     fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
         build_default_plan(ctx.squad) catch {
             e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
         }
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
     }
 }
 

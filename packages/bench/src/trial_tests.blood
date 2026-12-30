@@ -1,0 +1,171 @@
+namespace bench.campaign
+
+priv fn make_trial_club(idx: u16) -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad: Vec<sim.domain.Player> = []
+    let contracts: Vec<sim.domain.Contract> = []
+    let base_rating: u8 = 85 - idx.to_u8()
+    for p in 0u32..22u32 {
+        let pid = idx.to_u32() * 100 + p + 1
+        let is_gk = p < 2
+        let r = sim.domain.Rating(base_rating)
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: pid },
+            is_goalkeeper: is_gk,
+            age: (21 + (p % 11)).to_u8(),
+            defending: r,
+            passing: r,
+            finishing: r,
+            pressing: r,
+            pace: r,
+            goalkeeping: if is_gk { r } else { 18 },
+            composure: r,
+            aerial: r,
+            tactical_iq: r,
+            stamina: 92,
+            morale: 78,
+            availability: .Available,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
+        })
+        contracts.push(sim.domain.Contract {
+            player_id: sim.domain.PlayerId { raw: pid },
+            weekly_wage: sim.domain.MoneyEur { raw: 25_000 },
+            years_remaining: 3,
+            role: if p < 4 { .StarPlayer } else { .FirstTeam },
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: idx },
+        name: "Trial Club $idx",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 40_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_800_000 },
+        contracts: move contracts,
+        tactical_cohesion: 74,
+    })?
+}
+
+priv fn make_trial_dataset() -> bench.ports.VerifiedLeagueDataset fails { sim.domain.ClubParseError } {
+    let clubs = Vec.with_capacity<sim.domain.VerifiedClub>(20)
+    let archetypes: [sim.rivals.ClubArchetype; 20] = [.PragmaticCounter; 20]
+    for i in 1u16..=20u16 {
+        clubs.push(make_trial_club(i)?)
+        archetypes[i.to_u64() - 1] = match i % 5 {
+            0 => .HighPressPossessor
+            1 => .PragmaticCounter
+            2 => .CompactLowBlock
+            3 => .WingOverloadDirect
+            _ => .YouthMoneyball
+        }
+    }
+    bench.ports.VerifiedLeagueDataset {
+        name: "trial_fixture_v1",
+        content_hash: "0000",
+        title_contender_club: sim.domain.ClubId { raw: 1 },
+        mid_table_push_club: sim.domain.ClubId { raw: 9 },
+        relegation_crisis_club: sim.domain.ClubId { raw: 18 },
+        clubs: move clubs,
+        archetypes,
+        market_listings: [],
+    }
+}
+
+priv layer DeterministicTrialAgent: bench.ports.ManagerAgent {
+    fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        []
+    }
+
+    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+        sim.rivals.rival_weekly_directive(ctx.club, .HighPressPossessor, ctx.load) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+    }
+
+    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+        let gk_opt: Option<sim.domain.PlayerId> = .None
+        let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+        let bench_ids = Vec.with_capacity<sim.domain.PlayerId>(7)
+        let zone = sim.domain.PitchZone { row: 1, channel: 2 }
+        for p in ctx.squad {
+            if !(p.availability is .Available) { continue }
+            if p.is_goalkeeper && gk_opt.is_none() {
+                gk_opt = .Some(p.id)
+            } else if !p.is_goalkeeper && outfield.len() < 10 {
+                outfield.push(sim.domain.OutfieldSlot { player_id: p.id, zone, role: .BoxToBox })
+            } else if bench_ids.len() < 7 {
+                bench_ids.push(p.id)
+            }
+        }
+        let .Some(gk_id) = gk_opt else {
+            fail bench.ports.AgentError.MalformedPayload { detail: "no fit gk" }
+        }
+        sim.tactics.parse_match_plan(
+            ctx.squad,
+            sim.tactics.RawMatchPlanDraft {
+                lineup: sim.domain.RawLineupDraft {
+                    goalkeeper: gk_id,
+                    outfield: move outfield,
+                    bench: move bench_ids,
+                },
+                profile: sim.tactics.TacticalProfile {
+                    press: .HighPress,
+                    progression: .BalancedBuild,
+                    focus: .HalfSpaces,
+                },
+                rules: [],
+            },
+        ) catch {
+            e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+        }
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
+    }
+}
+
+priv layer FailingAgent: bench.ports.ManagerAgent {
+    fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.MalformedPayload { detail: "bad transfer json" }
+    }
+
+    fn plan_training_week(_ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.MalformedPayload { detail: "bad training json" }
+    }
+
+    fn submit_match_plan(_ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.TransportTimeout { elapsed_ms: 5_000 }
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
+    }
+}
+
+test "run_full_season_trial is bit-exact deterministic across repeated runs of (seed: 20261230, trial: 0)" {
+    let ds = make_trial_dataset()?
+    let seed = sim.domain.SeasonSeed { raw: 20261230 }
+
+    provide { DeterministicTrialAgent, NullTelemetry } {
+        let ev_a = run_full_season_trial("baseline-v1", .TitleContender, seed, 0, ds)?
+        let ev_b = run_full_season_trial("baseline-v1", .TitleContender, seed, 0, ds)?
+        assert ev_a == ev_b
+        assert ev_a.final_rank >= 1 && ev_a.final_rank <= 20
+        assert ev_a.schema_rejections == 0
+        assert ev_a.xg_for_milli > 0
+        assert ev_a.late_season_availability_bp <= 10_000
+    }
+}
+
+test "run_full_season_trial fails closed and tallies schema_rejections when ManagerAgent errors" {
+    let ds = make_trial_dataset()?
+    let seed = sim.domain.SeasonSeed { raw: 20261230 }
+
+    provide { FailingAgent, NullTelemetry } {
+        let ev = run_full_season_trial("broken-llm", .MidTablePush, seed, 0, ds)?
+        // 6 transfer weeks + 38 training weeks + 38 match plans = 82 rejections!
+        assert ev.schema_rejections == 82
+        assert ev.final_rank >= 1 && ev.final_rank <= 20
+    }
+}

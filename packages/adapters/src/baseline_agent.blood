@@ -78,8 +78,29 @@ pub fn select_heuristic_plan(
 
 /// Deterministic heuristic implementation of `ManagerAgent` requiring zero network calls.
 pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
+    fn plan_transfer_week(ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        let pool = sim.season.TransferMarketPool.new(ctx.listings.clone())
+        let rng = sim.rng.derive_stream(
+            sim.domain.SeasonSeed { raw: 0xBA5E_11EE },
+            ctx.trial_index,
+            .RivalDecision,
+            ctx.club.id().raw.to_u64(),
+        )
+        sim.rivals.rival_transfer_orders(ctx.phase, ctx.club, .HighPressPossessor, pool, mut rng)
+    }
+
+    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+        sim.rivals.rival_weekly_directive(ctx.club, .HighPressPossessor, ctx.load) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+    }
+
     fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
         select_heuristic_plan(ctx.squad, ctx.opponent_last_press)?
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
     }
 }
 

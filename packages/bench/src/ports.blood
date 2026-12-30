@@ -8,6 +8,13 @@ pub enum ScenarioTier {
     RelegationCrisis
 }
 
+/// Half-time coaching mode: 1 LLM call/match (declarative triggers only) vs 2 calls/match.
+@derive(Copy, Eq, Show)
+pub enum HalfTimeMode {
+    DeclarativeOnly
+    InteractiveHalfTime
+}
+
 /// Pre-match observation snapshot presented to the benchmarked manager agent.
 pub struct MatchContext {
     pub trial_index: u32
@@ -19,12 +26,39 @@ pub struct MatchContext {
     pub opponent_last_press: sim.tactics.PressRegime
 }
 
+/// Transfer-window decision context presented during `SummerWindow` and `WinterWindow`.
+pub struct TransferContext {
+    pub trial_index: u32
+    pub phase: sim.season.SeasonPhase
+    pub club: sim.domain.VerifiedClub
+    pub listings: Vec<sim.season.MarketListing>
+}
+
+/// Weekly training decision context presented before each matchweek.
+pub struct TrainingContext {
+    pub trial_index: u32
+    pub round: u8
+    pub load: sim.rivals.ScheduleLoad
+    pub club: sim.domain.VerifiedClub
+}
+
+/// Minute-45 half-time telemetry snapshot for optional interactive half-time revisions.
+pub struct HalfTimeContext {
+    pub trial_index: u32
+    pub fixture_id: sim.domain.FixtureId
+    pub managed_club: sim.domain.ClubId
+    pub telemetry: sim.match_engine.HalfTimeTelemetry
+}
+
 /// Expected failure algebra for external agent calls (network timeout, wire decode, or domain parse rejection).
 @derive(Eq, Show)
 pub enum AgentError {
     TransportTimeout { elapsed_ms: u64 }
     MalformedPayload { detail: str }
     InvalidMatchPlan { cause: sim.tactics.MatchPlanParseError }
+    InvalidWeeklyDirective { cause: sim.season.WeeklyParseError }
+    InvalidTransferOrder { cause: sim.season.TransferParseError }
+    InvalidHalfTimePlan { cause: sim.match_engine.HalfTimeParseError }
 }
 
 /// Canonical wide-event telemetry record emitted once per completed season trial.
@@ -35,19 +69,25 @@ pub struct TrialWideEvent {
     pub tier: ScenarioTier
     pub master_seed: u64
     pub trial_index: u32
+    pub final_rank: u8
     pub points: u16
     pub goal_difference: i32
     pub xg_for_milli: u32
     pub xg_against_milli: u32
     pub triggers_fired: u32
     pub schema_rejections: u32
+    pub net_transfer_spend_eur: i64
+    pub late_season_availability_bp: u16
     pub elapsed_micros: u64
 }
 
 /// Narrow consumer-declared port for the single managed club's decision maker
 /// (wired to an LLM HTTP layer in benchmark runs, a baseline heuristic in calibration, or TUI input in play mode).
 pub service ManagerAgent {
+    fn plan_transfer_week(ctx: TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { AgentError };
+    fn plan_training_week(ctx: TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { AgentError };
     fn submit_match_plan(ctx: MatchContext) -> sim.tactics.VerifiedMatchPlan fails { AgentError };
+    fn revise_half_time(ctx: HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { AgentError };
 }
 
 /// Narrow port for emitting canonical wide events without scattering log lines across business logic.

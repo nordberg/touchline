@@ -89,12 +89,15 @@ pub fn run_smoke_campaign(
             tier: cfg.tier,
             master_seed: cfg.master_seed.raw,
             trial_index: t,
+            final_rank: 1,
             points: pts,
             goal_difference: row.goal_difference(),
             xg_for_milli: xg_for,
             xg_against_milli: xg_against,
             triggers_fired: fired,
             schema_rejections: rejections,
+            net_transfer_spend_eur: 0,
+            late_season_availability_bp: 10_000,
             elapsed_micros: 0,
         })
     }
