@@ -139,11 +139,11 @@ priv fn cohesion_delta(focus: TrainingFocus, intensity: TrainingIntensity) -> i3
 }
 
 priv fn stamina_net_delta(focus: TrainingFocus, intensity: TrainingIntensity, rested: bool) -> i32 {
-    let recovery: i32 = 28 + (if rested { 12 } else { 0 }) + (if focus == .ActiveRecovery { 10 } else { 0 })
+    let recovery: i32 = 34 + (if rested { 12 } else { 0 }) + (if focus == .ActiveRecovery { 10 } else { 0 })
     let load: i32 = match intensity {
         .Low => 4
-        .Standard => 10
-        .High => 18
+        .Standard => 9
+        .High => 20
     }
     let focus_load: i32 = match focus {
         .PhysicalConditioning => 3

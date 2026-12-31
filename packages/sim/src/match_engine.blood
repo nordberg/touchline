@@ -182,19 +182,19 @@ priv fn tempo_possessions_per_half(style: sim.tactics.ProgressionStyle) -> u64 {
 }
 
 /// Stamina drain per possession in milli-stamina (`1_000 == 1` stamina point).
-/// Across ~140 possessions: LowBlock ~22, MidBlock ~30, HighPress ~44, CounterPress ~52.
+/// Across ~140 possessions: LowBlock ~20, MidBlock ~28, HighPress ~44, CounterPress ~52.
 priv fn drain_milli_per_possession(profile: sim.tactics.TacticalProfile) -> u32 {
     let press_drain: u32 = match profile.press {
-        .LowBlock => 155
-        .MidBlock => 215
-        .HighPress => 315
-        .CounterPress => 370
+        .LowBlock => 145
+        .MidBlock => 190
+        .HighPress => 305
+        .CounterPress => 365
     }
     let style_drain: u32 = match profile.progression {
         .PatientPossession => 0
-        .BalancedBuild => 15
-        .VerticalCounter => 30
-        .DirectChannel => 25
+        .BalancedBuild => 12
+        .VerticalCounter => 25
+        .DirectChannel => 22
     }
     press_drain + style_drain
 }
