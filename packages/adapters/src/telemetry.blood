@@ -1,7 +1,7 @@
 namespace adapters.telemetry
 
 /// Aggregated LLM latency and token telemetry derived from `DecisionWideEvent`s.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct LatencySummary {
     pub decisions_count: u64
     pub p50_micros: u64
