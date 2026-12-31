@@ -1,0 +1,254 @@
+namespace adapters.llm
+
+/// Supported external LLM HTTP wire protocols (replaces boolean provider flags).
+@derive(Copy, Eq, Show)
+pub enum LlmProvider {
+    OpenAiCompatible
+    Anthropic
+}
+
+/// Configuration for an external LLM endpoint.
+/// `api_key` is wrapped in `std.Redacted<str>` so formatting or logging config values never leaks secrets.
+pub struct LlmEndpointConfig {
+    pub provider: LlmProvider = .OpenAiCompatible
+    pub api_key: std.Redacted<str>
+    pub base_url: str
+    pub model_id: str
+    pub timeout_ms: u64 = 30_000
+    pub max_requests_per_sec: u32 = 5
+    pub temperature_milli: u16 = 0
+}
+
+/// Formats a safe, secret-free summary of an endpoint configuration for diagnostics.
+pub fn LlmEndpointConfig.safe_summary(cfg: LlmEndpointConfig) -> str {
+    "provider=${cfg.provider} url=${cfg.base_url} model=${cfg.model_id} key=${cfg.api_key} timeout_ms=${cfg.timeout_ms} rps=${cfg.max_requests_per_sec}"
+}
+
+@derive(std.Json)
+priv struct ChatMessageWire {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct OpenAiRequestWire {
+    model: str
+    temperature: f64
+    messages: Vec<ChatMessageWire>
+}
+
+@derive(std.Json)
+priv struct OpenAiChoiceWire {
+    message: ChatMessageWire
+}
+
+@derive(std.Json)
+priv struct OpenAiResponseWire {
+    choices: Vec<OpenAiChoiceWire>
+}
+
+@derive(std.Json)
+priv struct AnthropicRequestWire {
+    model: str
+    max_tokens: u32
+    temperature: f64
+    messages: Vec<ChatMessageWire>
+}
+
+@derive(std.Json)
+priv struct AnthropicContentBlockWire {
+    text: str
+}
+
+@derive(std.Json)
+priv struct AnthropicResponseWire {
+    content: Vec<AnthropicContentBlockWire>
+}
+
+/// Builds a signed, timeout-bounded HTTP POST request for `cfg` and `prompt`.
+/// Exposes `cfg.api_key` solely into the outbound HTTP auth header, never into error strings.
+pub fn build_chat_request(
+    cfg: LlmEndpointConfig,
+    prompt: str,
+) -> http.ClientRequest fails { bench.ports.AgentError } {
+    let temp = cfg.temperature_milli.to_f64() / 1_000.0
+    let body_json: str = match cfg.provider {
+        .OpenAiCompatible => std.json.encode(OpenAiRequestWire {
+            model: cfg.model_id.clone(),
+            temperature: temp,
+            messages: [
+                ChatMessageWire { role: "system", content: "You are a European football manager. Respond with raw JSON only." },
+                ChatMessageWire { role: "user", content: prompt.clone() },
+            ],
+        })
+        .Anthropic => std.json.encode(AnthropicRequestWire {
+            model: cfg.model_id.clone(),
+            max_tokens: 2_048,
+            temperature: temp,
+            messages: [
+                ChatMessageWire { role: "user", content: prompt.clone() },
+            ],
+        })
+    }
+
+    let timeout = http.ClientTimeout {
+        connect_ms: std.num.min(cfg.timeout_ms, 10_000u64),
+        headers_ms: cfg.timeout_ms,
+        total_ms: cfg.timeout_ms,
+        idle_ms: cfg.timeout_ms,
+    }
+
+    let req = http.ClientRequest.post(cfg.base_url)
+        .with_text_body(body_json)
+        .with_timeout(timeout)
+
+    req = req.with_header("content-type", "application/json") catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid content-type header" }
+    }
+
+    match cfg.provider {
+        .OpenAiCompatible => {
+            let auth_val = "Bearer ${cfg.api_key.expose()}"
+            req = req.with_header("authorization", auth_val) catch {
+                _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid authorization header (${cfg.api_key})" }
+            }
+        }
+        .Anthropic => {
+            req = req.with_header("x-api-key", cfg.api_key.expose()) catch {
+                _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid x-api-key header (${cfg.api_key})" }
+            }
+            req = req.with_header("anthropic-version", "2023-06-01") catch {
+                _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid anthropic-version header" }
+            }
+        }
+    }
+
+    req
+}
+
+priv fn extract_provider_content(
+    provider: LlmProvider,
+    body_text: str,
+) -> str fails { bench.ports.AgentError } {
+    match provider {
+        .OpenAiCompatible => {
+            let parsed = std.json.decode<OpenAiResponseWire>(body_text) catch {
+                _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid OpenAI-compatible response JSON" }
+            }
+            if parsed.choices.len() == 0 {
+                fail bench.ports.AgentError.MalformedPayload { detail: "empty choices array in LLM response" }
+            }
+            parsed.choices[0].message.content.clone()
+        }
+        .Anthropic => {
+            let parsed = std.json.decode<AnthropicResponseWire>(body_text) catch {
+                _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid Anthropic response JSON" }
+            }
+            if parsed.content.len() == 0 {
+                fail bench.ports.AgentError.MalformedPayload { detail: "empty content array in Anthropic response" }
+            }
+            parsed.content[0].text.clone()
+        }
+    }
+}
+
+priv fn pace_and_call_llm(
+    cfg: LlmEndpointConfig,
+    limiter: ratelimit.AtomicLimiter,
+    prompt: str,
+) -> str needs { http.Client, std.sys.Clock } fails { bench.ports.AgentError } {
+    let now_ns = std.sys.Clock.now()
+    let max_wait_ns = cfg.timeout_ms * 1_000_000
+    match limiter.reserve(now_ns, max_wait_ns) {
+        .Reserved(res) => {
+            if res.wait_ns > 0 {
+                std.sys.Clock.sleep(std.time.Duration { ns: res.wait_ns.to_i64() })
+            }
+        }
+        .Denied { .. } | .ExceedsBurst => {
+            fail bench.ports.AgentError.TransportTimeout { elapsed_ms: cfg.timeout_ms }
+        }
+    }
+
+    let req = build_chat_request(cfg, prompt)?
+    let start_ns = std.sys.Clock.now()
+    let resp = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => {
+            let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+            if kind is .Timeout { .. } {
+                fail bench.ports.AgentError.TransportTimeout { elapsed_ms }
+            }
+            fail bench.ports.AgentError.MalformedPayload {
+                detail: "HTTP transport error for ${cfg.base_url} (${cfg.api_key})",
+            }
+        }
+        http.ClientError.Response { status, .. } => {
+            fail bench.ports.AgentError.MalformedPayload {
+                detail: "HTTP status $status from ${cfg.base_url} (${cfg.api_key})",
+            }
+        }
+    }
+
+    if resp.status < 200 || resp.status >= 300 {
+        fail bench.ports.AgentError.MalformedPayload {
+            detail: "HTTP status ${resp.status} from ${cfg.base_url} (${cfg.api_key})",
+        }
+    }
+
+    let body_text = std.text.from_utf8(resp.body) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "non-UTF-8 HTTP response body" }
+    }
+    extract_provider_content(cfg.provider, body_text)?
+}
+
+priv fn make_limiter(cfg: LlmEndpointConfig) -> ratelimit.AtomicLimiter {
+    let rps: u64 = if cfg.max_requests_per_sec == 0 { 1 } else { cfg.max_requests_per_sec.to_u64() }
+    ratelimit.AtomicLimiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_second(rps),
+        burst: rps,
+    })
+}
+
+/// Shareable HTTP-backed `ManagerAgent` layer enforcing GCRA/token-bucket pacing (`ratelimit`),
+/// per-call deadlines, `std.Redacted` secret isolation, and 1-shot parse-error repair.
+pub layer HttpLlmAgent(move config: LlmEndpointConfig): bench.ports.ManagerAgent needs {
+    http.Client,
+    std.sys.Clock,
+    bench.ports.TelemetrySink,
+} {
+    let limiter: ratelimit.AtomicLimiter = make_limiter(config)
+
+    fn plan_transfer_week(ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        let prompt = adapters.wire.render_transfer_prompt(ctx)
+        adapters.wire.execute_with_single_repair(
+            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "transfer", round: 0 },
+            prompt,
+            { p => try pace_and_call_llm(config, limiter, p) },
+            { raw => try adapters.wire.decode_and_parse_transfer_orders(ctx.phase, ctx.club, raw) },
+        )?
+    }
+
+    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+        let prompt = adapters.wire.render_weekly_prompt(ctx)
+        adapters.wire.execute_with_single_repair(
+            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "training", round: ctx.round },
+            prompt,
+            { p => try pace_and_call_llm(config, limiter, p) },
+            { raw => try adapters.wire.decode_and_parse_weekly_directive(ctx.club, raw) },
+        )?
+    }
+
+    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+        let prompt = adapters.wire.render_match_prompt(ctx)
+        adapters.wire.execute_with_single_repair(
+            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "match", round: 0 },
+            prompt,
+            { p => try pace_and_call_llm(config, limiter, p) },
+            { raw => try adapters.wire.decode_and_parse_match_plan(ctx.squad, raw) },
+        )?
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
+    }
+}

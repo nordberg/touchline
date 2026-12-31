@@ -1,0 +1,155 @@
+namespace adapters.llm
+
+priv fn llm_test_club() -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad = Vec.with_capacity<sim.domain.Player>(20)
+    let contracts = Vec.with_capacity<sim.domain.Contract>(20)
+    for id in 1u32..=20u32 {
+        let is_gk = id <= 2
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: id },
+            is_goalkeeper: is_gk,
+            age: 25,
+            defending: 76,
+            passing: 76,
+            finishing: 76,
+            pressing: 76,
+            pace: 76,
+            goalkeeping: if is_gk { 82 } else { 18 },
+            composure: 74,
+            aerial: 74,
+            tactical_iq: 74,
+            stamina: 92,
+            morale: 80,
+            availability: .Available,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
+        })
+        contracts.push(sim.domain.Contract {
+            player_id: sim.domain.PlayerId { raw: id },
+            weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+            years_remaining: 3,
+            role: .FirstTeam,
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: 1 },
+        name: "Stub LLM FC",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 20_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 75,
+    })?
+}
+
+test "build_chat_request sets provider auth headers and never leaks Redacted secret in summary" {
+    let secret = "sk-touchline-super-secret-999"
+    let cfg = LlmEndpointConfig {
+        provider: .OpenAiCompatible,
+        api_key: std.Redacted.new(secret.clone()),
+        base_url: "http://127.0.0.1:8080/v1/chat/completions",
+        model_id: "test-model-v1",
+        timeout_ms: 5_000,
+        max_requests_per_sec: 10,
+        temperature_milli: 0,
+    }
+
+    let summary = cfg.safe_summary()
+    assert !summary.contains(secret)
+    assert summary.contains("test-model-v1")
+
+    let req = build_chat_request(cfg, "hello")?
+    assert req.headers.get("authorization") == .Some("Bearer sk-touchline-super-secret-999")
+    assert req.headers.get("content-type") == .Some("application/json")
+
+    let anth_cfg = LlmEndpointConfig {
+        provider: .Anthropic,
+        api_key: std.Redacted.new(secret.clone()),
+        base_url: "http://127.0.0.1:8080/v1/messages",
+        model_id: "claude-test",
+        timeout_ms: 5_000,
+        max_requests_per_sec: 10,
+        temperature_milli: 0,
+    }
+    let anth_req = build_chat_request(anth_cfg, "hello")?
+    assert anth_req.headers.get("x-api-key") == .Some(secret)
+    assert anth_req.headers.get("anthropic-version") == .Some("2023-06-01")
+}
+
+test "HttpLlmAgent executes hermetic stubbed weekly directive request and translates timeouts without leaking secrets" {
+    let secret = "sk-do-not-leak-me-42"
+    let ok_body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"focus\":\"tactical_cohesion\",\"intensity\":\"standard\",\"rested_players\":[3]}"}}]}"#
+    let stub_ok = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Ok {
+            status: 200,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(ok_body),
+        }),
+    }
+
+    let cfg = LlmEndpointConfig {
+        provider: .OpenAiCompatible,
+        api_key: std.Redacted.new(secret.clone()),
+        base_url: "http://127.0.0.1:9999/v1/chat/completions",
+        model_id: "stub-gpt",
+        timeout_ms: 2_000,
+        max_requests_per_sec: 5,
+        temperature_milli: 0,
+    }
+    let club = llm_test_club()?
+
+    provide {
+        std.sys.Clock.Fixed,
+        adapters.baseline.SilentTelemetry,
+        http.Client.Stub(move stub_ok),
+        HttpLlmAgent(move cfg),
+    } {
+        let dir = bench.ports.ManagerAgent.plan_training_week(bench.ports.TrainingContext {
+            trial_index: 0,
+            round: 1,
+            load: .Normal,
+            club: club.clone(),
+        })?
+        assert dir.focus() == .TacticalCohesion
+        assert dir.intensity() == .Standard
+        assert dir.rested_slice().len() == 1
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+
+    // Timeout translation + zero secret leakage.
+    let stub_timeout = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Err { kind: .Timeout { phase: .Total } }),
+    }
+    let cfg_t = LlmEndpointConfig {
+        provider: .OpenAiCompatible,
+        api_key: std.Redacted.new(secret.clone()),
+        base_url: "http://127.0.0.1:9999/v1/chat/completions",
+        model_id: "stub-gpt",
+        timeout_ms: 2_000,
+        max_requests_per_sec: 5,
+        temperature_milli: 0,
+    }
+    provide {
+        std.sys.Clock.Fixed,
+        adapters.baseline.SilentTelemetry,
+        http.Client.Stub(move stub_timeout),
+        HttpLlmAgent(move cfg_t),
+    } {
+        let res = try bench.ports.ManagerAgent.plan_training_week(bench.ports.TrainingContext {
+            trial_index: 0,
+            round: 2,
+            load: .Normal,
+            club: club.clone(),
+        })
+        assert res is .Err(bench.ports.AgentError.TransportTimeout { .. })
+        if res is .Err(e) {
+            let rendered = "$e"
+            assert !rendered.contains(secret)
+        }
+    }
+}
