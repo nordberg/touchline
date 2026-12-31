@@ -1,0 +1,57 @@
+namespace adapters.baseline
+
+test "100-season causal separation calibration gate across all 3 ScenarioTiers" {
+    let ds = provide { std.sys.Host, adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+    }
+    let seed = sim.domain.SeasonSeed { raw: 20261230 }
+    let tiers: [bench.ports.ScenarioTier; 3] = [.TitleContender, .MidTablePush, .RelegationCrisis]
+
+    provide { std.tasks.PoolTasks, SilentTelemetry } {
+        for tier in tiers {
+            let out_rand = provide { RandomLegalAgent } {
+                bench.campaign.run_campaign(
+                    bench.campaign.CampaignConfig {
+                        model_id: "random-legal",
+                        tier,
+                        master_seed: seed,
+                        trial_count: 100,
+                    },
+                    ds,
+                    .None,
+                )?
+            }
+            let out_stat = provide { StaticMidBlockAgent } {
+                bench.campaign.run_campaign(
+                    bench.campaign.CampaignConfig {
+                        model_id: "static-midblock",
+                        tier,
+                        master_seed: seed,
+                        trial_count: 100,
+                    },
+                    ds,
+                    .Some(out_rand.trials),
+                )?
+            }
+            let out_base = provide { BaselineHeuristicAgent } {
+                bench.campaign.run_campaign(
+                    bench.campaign.CampaignConfig {
+                        model_id: "baseline-heuristic",
+                        tier,
+                        master_seed: seed,
+                        trial_count: 100,
+                    },
+                    ds,
+                    .Some(out_stat.trials),
+                )?
+            }
+
+            // Prove MeanPoints(BaselineHeuristicAgent) > MeanPoints(StaticMidBlockAgent) > MeanPoints(RandomLegalAgent)
+            // with 95% paired bootstrap lower CI > +4.0 points/season (> 4_000 milli-points).
+            assert out_stat.report.mean_points_milli > out_rand.report.mean_points_milli
+            assert out_base.report.mean_points_milli > out_stat.report.mean_points_milli
+            assert out_stat.report.delta_points_ci is .Some(ci_sr) && ci_sr.lower_95_milli > 4_000
+            assert out_base.report.delta_points_ci is .Some(ci_bs) && ci_bs.lower_95_milli > 4_000
+        }
+    }
+}

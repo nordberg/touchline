@@ -1,0 +1,33 @@
+namespace bench.campaign
+
+/// Pure statistical gate asserting that a candidate campaign beats a baseline by at least
+/// `min_lower_ci_milli` (e.g. `4_000` == `+4.0` points/season) at 95% paired bootstrap confidence.
+pub fn passes_separation_gate(
+    report: CampaignReport,
+    min_lower_ci_milli: i64,
+) -> bool {
+    if report.delta_points_ci is .Some(ci) {
+        ci.lower_95_milli > min_lower_ci_milli
+    } else {
+        false
+    }
+}
+
+test "passes_separation_gate enforces 95% paired bootstrap lower CI threshold" {
+    let strong: Vec<bench.ports.TrialWideEvent> = []
+    let weak: Vec<bench.ports.TrialWideEvent> = []
+    let tied: Vec<bench.ports.TrialWideEvent> = []
+
+    for i in 0u32..40u32 {
+        let base_pts: u16 = 45 + (i % 12).to_u16()
+        weak.push(make_event(i, base_pts, 12, 42_000, 48_000))
+        strong.push(make_event(i, base_pts + 7, 6, 54_000, 40_000))
+        tied.push(make_event(i, base_pts + 1, 11, 43_000, 47_000))
+    }
+
+    let rep_strong = compute_campaign_report(strong, .Some(weak), 20261230)
+    assert passes_separation_gate(rep_strong, 4_000)
+
+    let rep_tied = compute_campaign_report(tied, .Some(weak), 20261230)
+    assert !passes_separation_gate(rep_tied, 4_000)
+}

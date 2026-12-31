@@ -1,56 +1,143 @@
 namespace touchline
 
-@derive(Copy, cli.Command)
-priv struct Touchline {
-    @cli.Command(short: "n")
-    trials: u64 = 100
-    @cli.Command(short: "s")
-    seed: u64 = 20261230
+priv enum CliCommand {
+    Help
+    Bench {
+        config_path: Option<str>
+        tier_override: Option<str>
+        trials_override: Option<u32>
+        seed_override: Option<u64>
+        out_dir_override: Option<str>
+    }
+    Play {
+        tier: str
+        seed: u64
+    }
+    Calibrate {
+        trials: u32
+        seed: u64
+    }
 }
 
-priv fn bootstrap_squad() -> Vec<sim.domain.Player> {
-    let squad = Vec.with_capacity<sim.domain.Player>(18)
-    squad.push(sim.domain.Player {
-        id: sim.domain.PlayerId { raw: 1 },
-        is_goalkeeper: true,
-        defending: 72,
-        passing: 70,
-        finishing: 35,
-        pressing: 55,
-        pace: 64,
-        goalkeeping: 84,
-        stamina: 95,
-        morale: 82,
-        availability: .Available,
-        age: 26,
-        composure: 70,
-        aerial: 70,
-        tactical_iq: 70,
-        yellow_cards_accumulated: 0,
-        preferred_foot: .Right,
-    })
-    for id in 2u32..=18u32 {
-        squad.push(sim.domain.Player {
-            id: sim.domain.PlayerId { raw: id },
-            is_goalkeeper: false,
-            defending: 77,
-            passing: 79,
-            finishing: 76,
-            pressing: 80,
-            pace: 78,
-            goalkeeping: 20,
-            stamina: 92,
-            morale: 80,
-            availability: .Available,
-            age: 26,
-            composure: 70,
-            aerial: 70,
-            tactical_iq: 70,
-            yellow_cards_accumulated: 0,
-            preferred_foot: .Right,
-        })
+priv fn usage_text() -> str {
+    """
+    touchline — European football management simulator & 100-season CRN LLM benchmark
+
+    USAGE:
+      touchline bench [--config touchline.toml] [--tier all|contender|midtable|relegation] [--trials N] [--seed S] [--out-dir DIR]
+      touchline play [--tier contender|midtable|relegation] [--seed S]
+      touchline calibrate [--trials 100] [--seed S]
+    """
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { ConfigError } {
+    let val = std.num.parse_u64(raw) catch {
+        _ => fail ConfigError.InvalidValue { key: flag.clone(), detail: "expected positive integer, got '$raw'" }
     }
-    squad
+    if val == 0 {
+        fail ConfigError.InvalidValue { key: flag.clone(), detail: "must be > 0" }
+    }
+    val
+}
+
+priv fn parse_cli_args(args: [str]) -> CliCommand fails { ConfigError } {
+    if args.len() == 0 {
+        return .Calibrate { trials: 10, seed: 20261230 }
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+
+    if cmd == "bench" {
+        let config_path: Option<str> = .None
+        let tier_override: Option<str> = .None
+        let trials_override: Option<u32> = .None
+        let seed_override: Option<u64> = .None
+        let out_dir_override: Option<str> = .None
+
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let a = args[i]
+            if a == "--config" || a == "-c" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                config_path = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if a == "--tier" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                tier_override = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if a == "--trials" || a == "-n" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                let n = parse_u64_flag(a, args[i + 1])?
+                trials_override = .Some(n.to_u32())
+                continue(i + 2)
+            } else if a == "--seed" || a == "-s" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                seed_override = .Some(parse_u64_flag(a, args[i + 1])?)
+                continue(i + 2)
+            } else if a == "--out-dir" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                out_dir_override = .Some(args[i + 1].clone())
+                continue(i + 2)
+            } else if a == "--tui" {
+                continue(i + 1)
+            } else {
+                fail ConfigError.UnknownKey { key: a.clone() }
+            }
+        }
+        return .Bench {
+            config_path: move config_path,
+            tier_override: move tier_override,
+            trials_override,
+            seed_override,
+            out_dir_override: move out_dir_override,
+        }
+    }
+
+    if cmd == "play" {
+        let tier = "midtable"
+        let seed: u64 = 20261230
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let a = args[i]
+            if a == "--tier" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                tier = args[i + 1].clone()
+                continue(i + 2)
+            } else if a == "--seed" || a == "-s" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                seed = parse_u64_flag(a, args[i + 1])?
+                continue(i + 2)
+            } else {
+                fail ConfigError.UnknownKey { key: a.clone() }
+            }
+        }
+        return .Play { tier: move tier, seed }
+    }
+
+    if cmd == "calibrate" {
+        let trials: u32 = 100
+        let seed: u64 = 20261230
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let a = args[i]
+            if a == "--trials" || a == "-n" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                trials = parse_u64_flag(a, args[i + 1])?.to_u32()
+                continue(i + 2)
+            } else if a == "--seed" || a == "-s" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                seed = parse_u64_flag(a, args[i + 1])?
+                continue(i + 2)
+            } else {
+                fail ConfigError.UnknownKey { key: a.clone() }
+            }
+        }
+        return .Calibrate { trials, seed }
+    }
+
+    fail ConfigError.UnknownKey { key: cmd.clone() }
 }
 
 priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
@@ -63,49 +150,247 @@ priv fn write_stdout(text: str) -> bool needs { std.sys.Stdio } {
     true
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let opts = cli.parse<Touchline>(std.os.args()) catch {
-        u => {
-            if u.code == 0 {
-                if !write_stdout(u.message) { return 1 }
-            } else {
-                std.sys.Stdio.eprintln(u.message)
-            }
-            return u.code
-        }
-    }
-    if opts.trials == 0 || opts.trials > 10_000 {
-        std.sys.Stdio.eprintln("touchline: --trials must be between 1 and 10000")
-        return 2
-    }
+priv fn format_ci(ci_opt: Option<bench.campaign.BootstrapCi>) -> str {
+    let .Some(ci) = ci_opt else { return "n/a" }
+    let mean_10 = ci.mean_milli / 100
+    let lo_10 = ci.lower_95_milli / 100
+    let hi_10 = ci.upper_95_milli / 100
+    "${mean_10 / 10}.${if mean_10 < 0 { (-mean_10) % 10 } else { mean_10 % 10 }} [${lo_10 / 10}.${if lo_10 < 0 { (-lo_10) % 10 } else { lo_10 % 10 }}, ${hi_10 / 10}.${if hi_10 < 0 { (-hi_10) % 10 } else { hi_10 % 10 }}]"
+}
 
-    let squad = bootstrap_squad()
-    let rival_plan = adapters.baseline.select_heuristic_plan(squad, .MidBlock) catch {
+priv fn run_calibrate(trials: u32, seed_raw: u64) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let ds = provide { adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+    } catch {
         e => {
-            std.sys.Stdio.eprintln("touchline: failed to build baseline rival plan: $e")
+            std.sys.Stdio.eprintln("touchline: failed to load dataset: $e")
             return 1
         }
     }
 
-    let cfg = bench.campaign.CampaignConfig {
-        model_id: "baseline-heuristic",
-        tier: .TitleContender,
-        master_seed: sim.domain.SeasonSeed { raw: opts.seed },
-        trial_count: opts.trials.to_u32(),
+    let seed = sim.domain.SeasonSeed { raw: seed_raw }
+    let tiers: [bench.ports.ScenarioTier; 3] = [.TitleContender, .MidTablePush, .RelegationCrisis]
+    let start_ns = std.sys.Clock.now()
+
+    for tier in tiers {
+        let cfg_rand = bench.campaign.CampaignConfig {
+            model_id: "random-legal",
+            tier,
+            master_seed: seed,
+            trial_count: trials,
+        }
+        let cfg_stat = bench.campaign.CampaignConfig {
+            model_id: "static-midblock",
+            tier,
+            master_seed: seed,
+            trial_count: trials,
+        }
+        let cfg_base = bench.campaign.CampaignConfig {
+            model_id: "baseline-heuristic",
+            tier,
+            master_seed: seed,
+            trial_count: trials,
+        }
+
+        let out_rand = provide { adapters.baseline.RandomLegalAgent, adapters.baseline.SilentTelemetry } {
+            bench.campaign.run_campaign(cfg_rand, ds, .None)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("touchline: calibrate random failed: $e")
+                return 1
+            }
+        }
+        let out_stat = provide { adapters.baseline.StaticMidBlockAgent, adapters.baseline.SilentTelemetry } {
+            bench.campaign.run_campaign(cfg_stat, ds, .Some(out_rand.trials))?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("touchline: calibrate static failed: $e")
+                return 1
+            }
+        }
+        let out_base = provide { adapters.baseline.BaselineHeuristicAgent, adapters.baseline.SilentTelemetry } {
+            bench.campaign.run_campaign(cfg_base, ds, .Some(out_stat.trials))?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("touchline: calibrate baseline failed: $e")
+                return 1
+            }
+        }
+
+        let line = "tier=${tier} trials=${trials} | random=${out_rand.report.mean_points_milli / 1_000}pts | static=${out_stat.report.mean_points_milli / 1_000}pts (dStat-Rand=${format_ci(out_stat.report.delta_points_ci)}) | baseline=${out_base.report.mean_points_milli / 1_000}pts (dBase-Stat=${format_ci(out_base.report.delta_points_ci)})\n"
+        if !write_stdout(line) { return 1 }
     }
 
-    let summary = provide { adapters.baseline.BaselineHeuristicAgent, adapters.baseline.SilentTelemetry } {
-        bench.campaign.run_smoke_campaign(cfg, squad, rival_plan)
-    }
-
-    let msg = "touchline smoke benchmark: trials=${summary.trials_completed} seed=${opts.seed} p10=${summary.p10_points} p50=${summary.p50_points} p90=${summary.p90_points} triggers=${summary.total_triggers_fired} rejections=${summary.total_schema_rejections}\n"
-    if !write_stdout(msg) { return 1 }
+    let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+    let done = "calibrate complete: ${trials * 9} full 380-match seasons in ${elapsed_ms} ms\n"
+    if !write_stdout(done) { return 1 }
     0
+}
+
+priv fn run_bench(
+    config_path: Option<str>,
+    tier_override: Option<str>,
+    trials_override: Option<u32>,
+    seed_override: Option<u64>,
+    out_dir_override: Option<str>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let cfg = if config_path is .Some(path) {
+        let text = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("touchline: cannot read config $path: $kind")
+                return 2
+            }
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("touchline: non-UTF-8 config $path at $at")
+                return 2
+            }
+        }
+        parse_touchline_toml(text) catch {
+            e => {
+                std.sys.Stdio.eprintln("touchline: invalid config $path: $e")
+                return 2
+            }
+        }
+    } else {
+        TouchlineConfig.default_baseline()
+    }
+
+    if tier_override is .Some(t) { cfg.tier = t.clone() }
+    if trials_override is .Some(n) { cfg.trials = n }
+    if seed_override is .Some(s) { cfg.seed = s }
+    if out_dir_override is .Some(o) { cfg.out_dir = o.clone() }
+
+    let tiers = parse_tiers(cfg.tier) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: $e")
+            return 2
+        }
+    }
+
+    let ds = provide { adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league(cfg.dataset_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: failed to load dataset ${cfg.dataset_path}: $e")
+            return 1
+        }
+    }
+
+    let start_ns = std.sys.Clock.now()
+    for tier in tiers {
+        let store = std.sync.Shared.new_mutex(adapters.telemetry.TelemetryRecords.new())
+        let store_for_layer = store.share()
+        let camp_cfg = bench.campaign.CampaignConfig {
+            model_id: cfg.model_id.clone(),
+            tier,
+            master_seed: sim.domain.SeasonSeed { raw: cfg.seed },
+            trial_count: cfg.trials,
+        }
+        let out = provide {
+            adapters.baseline.BaselineHeuristicAgent,
+            adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
+        } {
+            bench.campaign.run_campaign(camp_cfg, ds, .None)?
+        } catch {
+            e => {
+                std.sync.Shared.release_mutex(move store)
+                std.sys.Stdio.eprintln("touchline: campaign failed: $e")
+                return 1
+            }
+        }
+
+        let records = std.sync.Shared.with_mutex(store) { rec =>
+            adapters.telemetry.TelemetryRecords {
+                trials: rec.trials.clone(),
+                decisions: rec.decisions.clone(),
+            }
+        }
+        std.sync.Shared.release_mutex(move store)
+
+        let tier_dir = std.path.join(cfg.out_dir, "${tier}")
+        adapters.telemetry.flush_artifacts(tier_dir, out.report, records) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("touchline: failed to write artifacts to $tier_dir: $kind")
+                return 1
+            }
+        }
+
+        let msg = "bench tier=${tier} model=${cfg.model_id} trials=${out.report.trials_completed} p10=${out.report.p10_points} p50=${out.report.p50_points} p90=${out.report.p90_points} mean=${out.report.mean_points_milli / 1_000}pts artifacts=${tier_dir}\n"
+        if !write_stdout(msg) { return 1 }
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+    let done = "bench complete in ${elapsed_ms} ms\n"
+    if !write_stdout(done) { return 1 }
+    0
+}
+
+priv fn run_play_summary(tier_raw: str, seed_raw: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tiers = parse_tiers(tier_raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: $e")
+            return 2
+        }
+    }
+    let ds = provide { adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: failed to load dataset: $e")
+            return 1
+        }
+    }
+    let play_state = adapters.tui.PlayState.init(ds, tiers[0], sim.domain.SeasonSeed { raw: seed_raw }) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: failed to init play session: $e")
+            return 1
+        }
+    }
+    let frame = adapters.tui.render_play_snapshot(play_state, 80, 24)
+    if !write_stdout(frame) { return 1 }
+    if !write_stdout("\n") { return 1 }
+    0
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let cmd = parse_cli_args(std.os.args()) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline: $e\n${usage_text()}")
+            return 2
+        }
+    }
+    match move cmd {
+        .Help => {
+            if !write_stdout(usage_text()) { return 1 }
+            0
+        }
+        .Bench { config_path, tier_override, trials_override, seed_override, out_dir_override } => {
+            run_bench(config_path, tier_override, trials_override, seed_override, out_dir_override)
+        }
+        .Play { tier, seed } => run_play_summary(tier, seed)
+        .Calibrate { trials, seed } => run_calibrate(trials, seed)
+    }
 }
 
 /// Entry point for the Touchline CLI binary.
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         run_cli()
     }
 }

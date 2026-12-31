@@ -1,0 +1,123 @@
+namespace touchline
+
+/// Typed configuration errors emitted at startup when parsing `touchline.toml`.
+@derive(Eq, Show)
+pub enum ConfigError {
+    MalformedToml { detail: str }
+    UnknownKey { key: str }
+    WrongType { key: str, expected: str }
+    InvalidValue { key: str, detail: str }
+}
+
+/// Validated `touchline.toml` benchmark configuration.
+pub struct TouchlineConfig {
+    pub model_id: str
+    pub provider: adapters.llm.LlmProvider
+    pub base_url: str
+    pub api_key_env: str
+    pub dataset_path: str
+    pub out_dir: str
+    pub tier: str
+    pub trials: u32
+    pub seed: u64
+    pub timeout_ms: u64
+    pub max_requests_per_sec: u32
+}
+
+/// Default configuration suitable for offline baseline benchmarking.
+pub fn TouchlineConfig.default_baseline() -> TouchlineConfig {
+    TouchlineConfig {
+        model_id: "baseline-heuristic",
+        provider: .OpenAiCompatible,
+        base_url: "https://api.openai.com/v1/chat/completions",
+        api_key_env: "TOUCHLINE_API_KEY",
+        dataset_path: "datasets/euro_premier_v1.json",
+        out_dir: "out",
+        tier: "all",
+        trials: 100,
+        seed: 20261230,
+        timeout_ms: 30_000,
+        max_requests_per_sec: 5,
+    }
+}
+
+priv fn expect_str(key: str, val: toml.Value) -> str fails { ConfigError } {
+    if val is .Str { v } {
+        v.clone()
+    } else {
+        fail ConfigError.WrongType { key: key.clone(), expected: "string" }
+    }
+}
+
+priv fn expect_pos_int(key: str, val: toml.Value) -> u64 fails { ConfigError } {
+    if val is .Int { v } {
+        if v <= 0 {
+            fail ConfigError.InvalidValue { key: key.clone(), detail: "must be > 0" }
+        }
+        v.to_u64()
+    } else {
+        fail ConfigError.WrongType { key: key.clone(), expected: "integer" }
+    }
+}
+
+/// Parses and schema-validates a `touchline.toml` document, failing closed on any unknown key
+/// or invalid value at startup.
+pub fn parse_touchline_toml(text: str) -> TouchlineConfig fails { ConfigError } {
+    let root = toml.parse(text) catch {
+        e => fail ConfigError.MalformedToml { detail: "$e" }
+    }
+    let cfg = TouchlineConfig.default_baseline()
+    let .Table { entries } = root else {
+        fail ConfigError.MalformedToml { detail: "root must be a TOML table" }
+    }
+
+    for entry in entries {
+        let k = entry.key
+        match k {
+            "model_id" => cfg.model_id = expect_str(k, entry.value)?
+            "provider" => {
+                let raw = expect_str(k, entry.value)?
+                cfg.provider = match raw {
+                    "openai" | "openrouter" | "openai_compatible" => .OpenAiCompatible
+                    "anthropic" => .Anthropic
+                    _ => fail ConfigError.InvalidValue { key: k.clone(), detail: "expected openai|openrouter|anthropic" }
+                }
+            }
+            "base_url" => cfg.base_url = expect_str(k, entry.value)?
+            "api_key_env" => cfg.api_key_env = expect_str(k, entry.value)?
+            "dataset_path" => cfg.dataset_path = expect_str(k, entry.value)?
+            "out_dir" => cfg.out_dir = expect_str(k, entry.value)?
+            "tier" => {
+                let raw = expect_str(k, entry.value)?
+                match raw {
+                    "all" | "contender" | "midtable" | "relegation" => cfg.tier = raw
+                    _ => fail ConfigError.InvalidValue { key: k.clone(), detail: "expected all|contender|midtable|relegation" }
+                }
+            }
+            "trials" => {
+                let n = expect_pos_int(k, entry.value)?
+                if n > 10_000 {
+                    fail ConfigError.InvalidValue { key: k.clone(), detail: "must be <= 10000" }
+                }
+                cfg.trials = n.to_u32()
+            }
+            "seed" => cfg.seed = expect_pos_int(k, entry.value)?
+            "timeout_ms" => cfg.timeout_ms = expect_pos_int(k, entry.value)?
+            "max_requests_per_sec" => cfg.max_requests_per_sec = expect_pos_int(k, entry.value)?.to_u32()
+            _ => fail ConfigError.UnknownKey { key: k.clone() }
+        }
+    }
+
+    cfg
+}
+
+/// Parses a CLI `--tier` string into a non-empty list of `ScenarioTier`s.
+pub fn parse_tiers(raw: str) -> Vec<bench.ports.ScenarioTier> fails { ConfigError } {
+    match raw {
+        "all" => [.TitleContender, .MidTablePush, .RelegationCrisis]
+        "contender" => [.TitleContender]
+        "midtable" => [.MidTablePush]
+        "relegation" => [.RelegationCrisis]
+        _ => fail ConfigError.InvalidValue { key: "tier", detail: "expected all|contender|midtable|relegation" }
+    }
+}

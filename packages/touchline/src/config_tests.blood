@@ -1,0 +1,35 @@
+namespace touchline
+
+test "parse_touchline_toml parses valid schema and rejects unknown keys at startup" {
+    let valid = """
+    model_id = "claude-opus-5.5"
+    provider = "anthropic"
+    base_url = "https://api.anthropic.com/v1/messages"
+    api_key_env = "ANTHROPIC_API_KEY"
+    dataset_path = "datasets/euro_premier_v1.json"
+    out_dir = "out/claude"
+    tier = "contender"
+    trials = 100
+    seed = 20261230
+    timeout_ms = 20000
+    max_requests_per_sec = 8
+    """
+    let cfg = parse_touchline_toml(valid)?
+    assert cfg.model_id == "claude-opus-5.5"
+    assert cfg.provider == .Anthropic
+    assert cfg.trials == 100
+    assert cfg.tier == "contender"
+
+    let unknown_key = """
+    model_id = "gpt-5"
+    typo_flag = 123
+    """
+    let res = try parse_touchline_toml(unknown_key)
+    assert res is .Err(ConfigError.UnknownKey { key: "typo_flag" })
+
+    let bad_tier = """
+    tier = "champions"
+    """
+    let tier_res = try parse_touchline_toml(bad_tier)
+    assert tier_res is .Err(ConfigError.InvalidValue { key: "tier", .. })
+}

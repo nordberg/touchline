@@ -430,3 +430,10 @@ pub fn render_play_view(mut v: tui.View<PlayMsg>, state: PlayState) {
         ])
     }
 }
+
+/// Renders one whole-cell text frame of `PlayState` at `(cols, rows)` for CLI previews and diagnostics.
+pub fn render_play_snapshot(state: PlayState, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<PlayMsg>(cols, rows)
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    app.text()
+}
