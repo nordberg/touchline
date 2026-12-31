@@ -1,0 +1,62 @@
+namespace adapters.tui
+
+test "interactive Play TUI passes lint_layout and audit_focus across tabs, rule creation, and match advance without a PTY" {
+    let ds = provide { std.sys.Host, adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league("datasets/euro_premier_v1.json")?
+    }
+    let state = PlayState.init(ds, .MidTablePush, sim.domain.SeasonSeed { raw: 2026_0602 })?
+    let app = tui.TestApp.new<PlayMsg>(100, 30)
+
+    // Screen 1: Squad & 4x5 Pitch — verify layout lint, focus audit, and keyboard Tab/Enter.
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    assert tui.audit_focus(app.rt).len() == 0
+    assert app.contains("PLAN VALID")
+
+    // Drive keyboard Enter on initial focused button ("Press") -> CyclePress, then Tab + Enter ("Focus") -> CycleFocus.
+    let .Some(idx1) = app.press('\r', 0) else { assert false; return }
+    state.handle_msg(app.rt.view.msgs[idx1.to_u64()])
+    assert state.profile.press == .CounterPress
+
+    let _ = app.press('\t', 0)
+    let .Some(idx2) = app.press('\r', 0) else { assert false; return }
+    state.handle_msg(app.rt.view.msgs[idx2.to_u64()])
+    assert state.profile.focus == .CentralThrough
+
+    // Screen 2: Touchline Rules — toggle rule #1 and verify compile_match_plan includes it.
+    state.handle_msg(.SelectTab { tab: .TouchlineRules })
+    state.handle_msg(.ToggleLateSubRule)
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    assert tui.audit_focus(app.rt).len() == 0
+    assert app.contains("PLAN VALID (1 rules)")
+
+    // Screen 5: Transfer Market during SummerWindow — queue a bid and advance through all 4 summer weeks into Round 1!
+    state.handle_msg(.SelectTab { tab: .TransferMarket })
+    state.handle_msg(.ToggleTransferBid)
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    assert app.contains("TRANSFERS VALID (1 queued)")
+
+    for _ in 0..4 {
+        state.handle_msg(.AdvanceStep)
+    }
+    assert state.season.phase() == .MatchWeek { round: 1 }
+
+    // Advance MatchWeek 1 using the human's compiled match plan and weekly directive!
+    state.handle_msg(.SelectTab { tab: .TrainingMorale })
+    state.handle_msg(.CycleTrainingFocus)
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    assert app.contains("TRAINING VALID")
+
+    state.handle_msg(.AdvanceStep)
+    assert state.season.phase() == .MatchWeek { round: 2 }
+
+    // Screen 6: League Table shows 1 match played.
+    state.handle_msg(.SelectTab { tab: .LeagueTable })
+    let _ = app.draw { v => render_play_view(mut v, state) }
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+    assert tui.audit_focus(app.rt).len() == 0
+    assert app.contains("P=1")
+}

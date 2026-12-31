@@ -1,0 +1,432 @@
+namespace adapters.tui
+
+/// Interactive human manager TUI screens (`tui.kit.tabs`).
+@derive(Copy, Eq, Show)
+pub enum PlayTab {
+    SquadPitch
+    TouchlineRules
+    OpponentScouting
+    TrainingMorale
+    TransferMarket
+    LeagueTable
+}
+
+/// Interactive keyboard/button commands for `touchline play`.
+@derive(Copy, Eq, Show)
+pub enum PlayMsg {
+    SelectTab { tab: PlayTab }
+    NextTab
+    CyclePress
+    CycleFocus
+    CycleTrainingFocus
+    ToggleLateSubRule
+    ToggleTransferBid
+    AdvanceStep
+    Quit
+}
+
+/// Retained interactive state for `touchline play`.
+/// All human drafts are compiled through the exact same `parse_match_plan`,
+/// `parse_weekly_directive`, and `parse_transfer_orders` domain parsers as LLMs.
+pub struct PlayState {
+    pub season: sim.season.SeasonState
+    pub managed_club: sim.domain.ClubId
+    pub active_tab: PlayTab
+    pub profile: sim.tactics.TacticalProfile
+    pub include_late_sub_rule: bool
+    pub training_focus: sim.season.TrainingFocus
+    pub training_intensity: sim.season.TrainingIntensity
+    pub pending_bid_player: Option<sim.domain.PlayerId>
+    pub last_feed: str
+    pub should_quit: bool
+}
+
+priv fn tab_index(tab: PlayTab) -> u64 {
+    match tab {
+        .SquadPitch => 0
+        .TouchlineRules => 1
+        .OpponentScouting => 2
+        .TrainingMorale => 3
+        .TransferMarket => 4
+        .LeagueTable => 5
+    }
+}
+
+priv fn next_tab(tab: PlayTab) -> PlayTab {
+    match tab {
+        .SquadPitch => .TouchlineRules
+        .TouchlineRules => .OpponentScouting
+        .OpponentScouting => .TrainingMorale
+        .TrainingMorale => .TransferMarket
+        .TransferMarket => .LeagueTable
+        .LeagueTable => .SquadPitch
+    }
+}
+
+priv fn find_club_by_id(clubs: [sim.domain.VerifiedClub], id: sim.domain.ClubId) -> Option<u64> {
+    for i in 0..clubs.len() {
+        if clubs[i].id() == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Initializes a human interactive season from a `VerifiedLeagueDataset`, `ScenarioTier`, and seed.
+pub fn PlayState.init(
+    dataset: bench.ports.VerifiedLeagueDataset,
+    tier: bench.ports.ScenarioTier,
+    seed: sim.domain.SeasonSeed,
+) -> PlayState fails { sim.season.SeasonError } {
+    let managed_club = dataset.club_for_tier(tier)
+    let clubs = Vec.with_capacity<sim.domain.VerifiedClub>(dataset.clubs.len())
+    for c in dataset.clubs {
+        clubs.push(c.clone())
+    }
+    let listings = Vec.with_capacity<sim.season.MarketListing>(dataset.market_listings.len())
+    for l in dataset.market_listings {
+        listings.push(l)
+    }
+    let season = sim.season.SeasonState.init(
+        move clubs,
+        dataset.archetypes,
+        sim.season.TransferMarketPool.new(move listings),
+        seed,
+        0,
+    )?
+    PlayState {
+        season: move season,
+        managed_club,
+        active_tab: .SquadPitch,
+        profile: sim.tactics.TacticalProfile {
+            press: .HighPress,
+            progression: .BalancedBuild,
+            focus: .HalfSpaces,
+        },
+        include_late_sub_rule: false,
+        training_focus: .TacticalCohesion,
+        training_intensity: .Standard,
+        pending_bid_player: .None,
+        last_feed: "Season initialized. Configure squad, rules, or press Advance.",
+        should_quit: false,
+    }
+}
+
+/// Compiles the human user's current squad/tactics/rules draft through `sim.tactics.parse_match_plan`.
+pub fn PlayState.compile_match_plan(
+    state: PlayState,
+) -> sim.tactics.VerifiedMatchPlan fails { sim.tactics.MatchPlanParseError } {
+    let .Some(c_idx) = find_club_by_id(state.season.clubs_view(), state.managed_club) else {
+        fail sim.tactics.MatchPlanParseError.InvalidLineup { cause: .WrongOutfieldCount { got: 0 } }
+    }
+    let squad = state.season.clubs_view()[c_idx].squad_view()
+    let gk_opt: Option<sim.domain.PlayerId> = .None
+    let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(7)
+
+    let rows: [u8; 10] = [0, 0, 0, 0, 1, 1, 2, 2, 2, 3]
+    let chs: [u8; 10] = [0, 1, 3, 4, 1, 3, 0, 2, 4, 2]
+    let roles: [sim.domain.OutfieldRole; 10] = [
+        .FullBack, .CenterBack, .CenterBack, .FullBack,
+        .HoldingMid, .BoxToBox, .Winger, .Playmaker, .InsideForward, .Striker,
+    ]
+
+    for p in squad {
+        if !(p.availability is .Available) { continue }
+        if p.is_goalkeeper && gk_opt.is_none() {
+            gk_opt = .Some(p.id)
+        } else if !p.is_goalkeeper && outfield.len() < 10 {
+            let idx = outfield.len()
+            outfield.push(sim.domain.OutfieldSlot {
+                player_id: p.id,
+                zone: sim.domain.PitchZone {
+                    row: sim.domain.PitchRow(rows[idx]),
+                    channel: sim.domain.PitchChannel(chs[idx]),
+                },
+                role: roles[idx],
+            })
+        } else if bench.len() < 7 {
+            bench.push(p.id)
+        }
+    }
+
+    let gk_id = if gk_opt is .Some(g) { g } else { sim.domain.PlayerId { raw: 0 } }
+    let rules = Vec.with_capacity<sim.tactics.TouchlineRule>(2)
+    if state.include_late_sub_rule && outfield.len() == 10 && bench.len() > 0 {
+        rules.push(sim.tactics.TouchlineRule {
+            condition: sim.tactics.TriggerCondition {
+                from_minute: 62,
+                to_minute: 90,
+                score: .AnyScore,
+            },
+            action: .Substitute {
+                off_starter: outfield[9].player_id,
+                on_bench: bench[0],
+                zone: sim.domain.PitchZone { row: 3, channel: 2 },
+                role: .Striker,
+            },
+        })
+    }
+
+    sim.tactics.parse_match_plan(
+        squad,
+        sim.tactics.RawMatchPlanDraft {
+            lineup: sim.domain.RawLineupDraft {
+                goalkeeper: gk_id,
+                outfield: move outfield,
+                bench: move bench,
+            },
+            profile: state.profile,
+            rules: move rules,
+        },
+    )?
+}
+
+/// Compiles the human user's weekly training draft through `sim.season.parse_weekly_directive`.
+pub fn PlayState.compile_weekly_directive(
+    state: PlayState,
+) -> sim.season.VerifiedWeeklyDirective fails { sim.season.WeeklyParseError } {
+    let .Some(c_idx) = find_club_by_id(state.season.clubs_view(), state.managed_club) else {
+        fail sim.season.WeeklyParseError.UnknownPlayer { player_id: sim.domain.PlayerId { raw: 0 } }
+    }
+    let club = state.season.clubs_view()[c_idx]
+    sim.season.parse_weekly_directive(
+        club,
+        sim.season.RawWeeklyDirective {
+            focus: state.training_focus,
+            intensity: state.training_intensity,
+            rested_players: [],
+        },
+    )?
+}
+
+/// Compiles the human user's transfer draft through `sim.season.parse_transfer_orders`.
+pub fn PlayState.compile_transfer_orders(
+    state: PlayState,
+) -> Vec<sim.season.VerifiedTransferOrder> fails { sim.season.TransferParseError } {
+    let .Some(c_idx) = find_club_by_id(state.season.clubs_view(), state.managed_club) else {
+        fail sim.season.TransferParseError.WindowClosed
+    }
+    let club = state.season.clubs_view()[c_idx]
+    let raw: Vec<sim.season.RawTransferOrder> = []
+    if state.pending_bid_player is .Some(pid) {
+        if state.season.market_view().find_listing(pid) is .Some(listing) {
+            raw.push(.BidForPlayer {
+                player_id: pid,
+                fee: listing.asking_price,
+                offered_weekly_wage: listing.min_weekly_wage,
+                years: 3,
+                role: .FirstTeam,
+            })
+        }
+    }
+    sim.season.parse_transfer_orders(state.season.phase(), club, raw)?
+}
+
+/// Processes one interactive `PlayMsg`, advancing the season through verified domain parsers.
+pub fn PlayState.handle_msg(mut state: PlayState, msg: PlayMsg) {
+    match msg {
+        .SelectTab { tab } => state.active_tab = tab
+        .NextTab => state.active_tab = next_tab(state.active_tab)
+        .CyclePress => {
+            let next_p: sim.tactics.PressRegime = match state.profile.press {
+                .LowBlock => .MidBlock
+                .MidBlock => .HighPress
+                .HighPress => .CounterPress
+                .CounterPress => .LowBlock
+            }
+            state.profile = sim.tactics.TacticalProfile { press: next_p, ..state.profile }
+        }
+        .CycleFocus => {
+            let next_f: sim.tactics.ChannelFocus = match state.profile.focus {
+                .LeftOverload => .HalfSpaces
+                .HalfSpaces => .CentralThrough
+                .CentralThrough => .RightOverload
+                .RightOverload => .BalancedWidth
+                .BalancedWidth => .LeftOverload
+            }
+            state.profile = sim.tactics.TacticalProfile { focus: next_f, ..state.profile }
+        }
+        .CycleTrainingFocus => {
+            state.training_focus = match state.training_focus {
+                .TacticalCohesion => .PhysicalConditioning
+                .PhysicalConditioning => .AttackingPatterns
+                .AttackingPatterns => .DefensiveShape
+                .DefensiveShape => .ActiveRecovery
+                .ActiveRecovery => .TacticalCohesion
+            }
+        }
+        .ToggleLateSubRule => {
+            state.include_late_sub_rule = !state.include_late_sub_rule
+            state.last_feed = if state.include_late_sub_rule {
+                "Rule #1 enabled: Min 62 fresh striker substitution."
+            } else {
+                "Rule #1 disabled."
+            }
+        }
+        .ToggleTransferBid => {
+            if state.pending_bid_player.is_some() {
+                state.pending_bid_player = .None
+                state.last_feed = "Cleared pending transfer bid."
+            } else {
+                let listings = state.season.market_view().listings_view()
+                if listings.len() > 0 {
+                    let pid = listings[0].player.id
+                    state.pending_bid_player = .Some(pid)
+                    state.last_feed = "Queued bid for market player #${pid.raw}."
+                }
+            }
+        }
+        .AdvanceStep => {
+            match state.season.phase() {
+                .SummerWindow { .. } | .WinterWindow { .. } => {
+                    let orders = match try state.compile_transfer_orders() {
+                        .Ok(v) => v
+                        .Err(e) => {
+                            state.last_feed = "Transfer draft invalid: $e"
+                            return
+                        }
+                    }
+                    match try sim.season.step_transfer_week(mut state.season, .Some(state.managed_club), orders) {
+                        .Ok(rep) => {
+                            state.pending_bid_player = .None
+                            state.last_feed = "Transfer week cleared (${rep.completed_transfers.len()} deals). Next: ${state.season.phase()}"
+                        }
+                        .Err(e) => state.last_feed = "Step failed: $e"
+                    }
+                }
+                .MatchWeek { round } => {
+                    let plan = match try state.compile_match_plan() {
+                        .Ok(p) => p
+                        .Err(e) => {
+                            state.last_feed = "Match plan invalid: $e"
+                            return
+                        }
+                    }
+                    let dir = match try state.compile_weekly_directive() {
+                        .Ok(d) => d
+                        .Err(e) => {
+                            state.last_feed = "Training directive invalid: $e"
+                            return
+                        }
+                    }
+                    match try sim.season.step_match_week(
+                        mut state.season,
+                        .Some(state.managed_club),
+                        .Some(move dir),
+                        .Some(move plan),
+                    ) {
+                        .Ok(rep) => state.last_feed = "Round $round complete (${rep.match_summaries.len()} matches). Next: ${rep.next_phase}"
+                        .Err(e) => state.last_feed = "Matchweek failed: $e"
+                    }
+                }
+                .Completed => state.last_feed = "Season complete! Check League Table."
+            }
+        }
+        .Quit => state.should_quit = true
+    }
+}
+
+/// Renders the 6-tab interactive human manager TUI with inline typed domain validation badges.
+pub fn render_play_view(mut v: tui.View<PlayMsg>, state: PlayState) {
+    let plan_badge: str = match try state.compile_match_plan() {
+        .Ok(p) => "PLAN VALID (${p.rules_slice().len()} rules)"
+        .Err(e) => "PLAN INVALID: $e"
+    }
+    let dir_badge: str = match try state.compile_weekly_directive() {
+        .Ok(_) => "TRAINING VALID"
+        .Err(e) => "TRAINING INVALID: $e"
+    }
+    let transfer_badge: str = match try state.compile_transfer_orders() {
+        .Ok(v_ord) => "TRANSFERS VALID (${v_ord.len()} queued)"
+        .Err(e) => "TRANSFERS: $e"
+    }
+
+    let tab_items: Vec<tui.kit.TabItem> = [
+        tui.kit.TabItem { label: "1:Squad" },
+        tui.kit.TabItem { label: "2:Rules" },
+        tui.kit.TabItem { label: "3:Scout" },
+        tui.kit.TabItem { label: "4:Train" },
+        tui.kit.TabItem { label: "5:Market" },
+        tui.kit.TabItem { label: "6:Table" },
+    ]
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { v =>
+        tui.kit.status_bar(
+            mut v,
+            "play_header",
+            "TOUCHLINE PLAY | Club #${state.managed_club.raw} | ${state.season.phase()}",
+            plan_badge,
+        )
+
+        tui.kit.tabs(mut v, "play_tabs", tab_items, tab_index(state.active_tab))
+
+        match state.active_tab {
+            .SquadPitch => {
+                tui.kit.panel(mut v, "tab_squad", "Squad & 4x5 Pitch", tui.Box { width: .Fill }) { v =>
+                    v.text("Tactics: press=${state.profile.press}  prog=${state.profile.progression}  focus=${state.profile.focus}")
+                    v.text("4x5 Grid: [0:LB LCB - RCB RB] [1:- DM - B2B -] [2:LW - PM - IF] [3:- - ST - -]")
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { v =>
+                        v.button("btn_press", "Press", .CyclePress)
+                        v.button("btn_focus", "Focus", .CycleFocus)
+                        v.button("btn_advance", "Advance", .AdvanceStep)
+                    }
+                }
+            }
+            .TouchlineRules => {
+                tui.kit.panel(mut v, "tab_rules", "Declarative Touchline Rules", tui.Box { width: .Fill }) { v =>
+                    let status = if state.include_late_sub_rule { "ENABLED (Min 62 Striker Sub)" } else { "NONE" }
+                    v.text("Rule #1: ${status}")
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { v =>
+                        v.button("btn_toggle_rule", "Toggle Rule #1", .ToggleLateSubRule)
+                        v.button("btn_advance_r", "Advance", .AdvanceStep)
+                    }
+                }
+            }
+            .OpponentScouting => {
+                tui.kit.panel(mut v, "tab_scout", "Opponent Scouting", tui.Box { width: .Fill }) { v =>
+                    v.text("League clubs: 20 | Schedule: 38 rounds double round-robin")
+                    v.text("Tip: Overload weak full-back channels and counter HighPress with VerticalCounter.")
+                    v.button("btn_advance_s", "Advance", .AdvanceStep)
+                }
+            }
+            .TrainingMorale => {
+                tui.kit.panel(mut v, "tab_train", "Training & Morale", tui.Box { width: .Fill }) { v =>
+                    v.text("Focus=${state.training_focus}  Intensity=${state.training_intensity}  [${dir_badge}]")
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { v =>
+                        v.button("btn_cycle_train", "Cycle Focus", .CycleTrainingFocus)
+                        v.button("btn_advance_t", "Advance", .AdvanceStep)
+                    }
+                }
+            }
+            .TransferMarket => {
+                tui.kit.panel(mut v, "tab_market", "Transfer Market", tui.Box { width: .Fill }) { v =>
+                    let count = state.season.market_view().listings_view().len()
+                    v.text("Active listings: ${count} | [${transfer_badge}]")
+                    v.row(tui.Box { width: .Fill, gap: 1 }) { v =>
+                        v.button("btn_bid", "Toggle Bid", .ToggleTransferBid)
+                        v.button("btn_advance_m", "Advance", .AdvanceStep)
+                    }
+                }
+            }
+            .LeagueTable => {
+                tui.kit.panel(mut v, "tab_table", "League Table (Top 5)", tui.Box { width: .Fill }) { v =>
+                    let table = state.season.ranked_table()
+                    for i in 0u64..5u64 {
+                        let r = table[i]
+                        v.text("#${i + 1} Club ${r.club_id.raw}  P=${r.played()}  Pts=${r.points()}  GD=${r.goal_difference()}")
+                    }
+                    v.button("btn_advance_l", "Advance", .AdvanceStep)
+                }
+            }
+        }
+
+        tui.kit.panel(mut v, "play_feed", "Match Feed", tui.Box { width: .Fill }) { v =>
+            v.text(state.last_feed)
+        }
+
+        tui.kit.key_hints(mut v, "play_hints", [
+            tui.kit.KeyHint { key: "Tab", label: "Focus" },
+            tui.kit.KeyHint { key: "Enter", label: "Activate" },
+            tui.kit.KeyHint { key: "q", label: "Quit" },
+        ])
+    }
+}
