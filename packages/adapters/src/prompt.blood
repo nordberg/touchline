@@ -1,0 +1,163 @@
+namespace adapters.wire
+
+priv fn push_availability(mut buf: std.bytes.Bytes, avail: sim.domain.Availability) {
+    match avail {
+        .Available => buf.push_str("OK")
+        .Injured { weeks_remaining } => {
+            buf.push_str("INJ(")
+            buf.push_u64(weeks_remaining.to_u64())
+            buf.push_str("w)")
+        }
+        .Suspended { matches_remaining } => {
+            buf.push_str("SUS(")
+            buf.push_u64(matches_remaining.to_u64())
+            buf.push_str("m)")
+        }
+    }
+}
+
+priv fn push_squad_table(mut buf: std.bytes.Bytes, squad: [sim.domain.Player]) {
+    buf.push_str("ID|GK|DEF|PAS|FIN|PRS|PAC|GKP|STM|MOR|YC|AVAIL\n")
+    for p in squad {
+        buf.push_u64(p.id.raw.to_u64())
+        buf.push_str(if p.is_goalkeeper { "|1|" } else { "|0|" })
+        let d: u8 = p.defending
+        let pa: u8 = p.passing
+        let f: u8 = p.finishing
+        let pr: u8 = p.pressing
+        let pc: u8 = p.pace
+        let gk: u8 = p.goalkeeping
+        let st: u8 = p.stamina
+        let mo: u8 = p.morale
+        buf.push_u64(d.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pa.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(f.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pr.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pc.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(gk.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(st.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(mo.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(p.yellow_cards_accumulated.to_u64())
+        buf.push_byte('|')
+        push_availability(mut buf, p.availability)
+        buf.push_byte('\n')
+    }
+}
+
+/// Deterministic, token-compact prompt (< 1,800 tokens) for a pre-match `VerifiedMatchPlan`.
+pub fn render_match_prompt(ctx: bench.ports.MatchContext) -> str {
+    let buf = std.bytes.Bytes.with_capacity(2_048)
+    buf.push_str("# TOUCHLINE MATCH PLAN\n")
+    buf.push_str("fixture=")
+    buf.push_u64(ctx.fixture_id.raw.to_u64())
+    buf.push_str(" club=")
+    buf.push_u64(ctx.managed_club.raw.to_u64())
+    buf.push_str(" opp=")
+    buf.push_u64(ctx.opponent_club.raw.to_u64())
+    buf.push_str(if ctx.is_home { " venue=HOME" } else { " venue=AWAY" })
+    buf.push_str(" opp_press=${ctx.opponent_last_press}\n")
+    push_squad_table(mut buf, ctx.squad)
+    buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
+    buf.push_str("{\"goalkeeper_id\":ID,\"outfield\":[{\"player_id\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"center_back|full_back|wing_back|holding_mid|box_to_box|playmaker|winger|inside_forward|striker\"}],\"bench_ids\":[ID...],\"press\":\"low_block|mid_block|high_press|counter_press\",\"progression\":\"patient_possession|balanced_build|vertical_counter|direct_channel\",\"focus\":\"left_overload|half_spaces|central_through|right_overload|balanced_width\",\"rules\":[...]}\n")
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Deterministic, token-compact prompt for a weekly training directive.
+pub fn render_weekly_prompt(ctx: bench.ports.TrainingContext) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1_536)
+    buf.push_str("# TOUCHLINE WEEKLY TRAINING\n")
+    buf.push_str("round=")
+    buf.push_u64(ctx.round.to_u64())
+    buf.push_str(" load=${ctx.load} cohesion=")
+    let coh: u8 = ctx.club.tactical_cohesion()
+    buf.push_u64(coh.to_u64())
+    buf.push_byte('\n')
+    push_squad_table(mut buf, ctx.club.squad_view())
+    buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
+    buf.push_str("{\"focus\":\"tactical_cohesion|physical_conditioning|attacking_patterns|defensive_shape|active_recovery\",\"intensity\":\"low|standard|high\",\"rested_players\":[ID...]}\n")
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Deterministic, token-compact prompt for a transfer window clearing week.
+pub fn render_transfer_prompt(ctx: bench.ports.TransferContext) -> str {
+    let buf = std.bytes.Bytes.with_capacity(2_048)
+    buf.push_str("# TOUCHLINE TRANSFER WINDOW\n")
+    buf.push_str("phase=${ctx.phase} budget_eur=")
+    buf.push_i64(ctx.club.ledger_view().transfer_budget().raw)
+    buf.push_str(" wage_headroom_eur=")
+    buf.push_i64(ctx.club.ledger_view().wage_headroom().raw)
+    buf.push_str(" squad_size=")
+    buf.push_u64(ctx.club.squad_size())
+    buf.push_byte('\n')
+    buf.push_str("MARKET (ID|GK|AGE|DEF|PAS|FIN|PRS|PAC|ASK_EUR|MIN_WAGE):\n")
+    let limit = std.num.min(ctx.listings.len(), 20u64)
+    for i in 0u64..limit {
+        let l = ctx.listings[i]
+        let p = l.player
+        buf.push_u64(p.id.raw.to_u64())
+        buf.push_str(if p.is_goalkeeper { "|1|" } else { "|0|" })
+        buf.push_u64(p.age.to_u64())
+        buf.push_byte('|')
+        let d: u8 = p.defending
+        let pa: u8 = p.passing
+        let f: u8 = p.finishing
+        let pr: u8 = p.pressing
+        let pc: u8 = p.pace
+        buf.push_u64(d.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pa.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(f.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pr.to_u64())
+        buf.push_byte('|')
+        buf.push_u64(pc.to_u64())
+        buf.push_byte('|')
+        buf.push_i64(l.asking_price.raw)
+        buf.push_byte('|')
+        buf.push_i64(l.min_weekly_wage.raw)
+        buf.push_byte('\n')
+    }
+    buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
+    buf.push_str("{\"orders\":[{\"kind\":\"bid_for_player|list_for_sale|release_or_sell|renew_contract\",\"player_id\":ID,\"fee\":0,\"weekly_wage\":0,\"years\":3,\"role\":\"star_player|first_team|squad_rotation|youth_prospect\"}]}\n")
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Deterministic, token-compact prompt for an optional Minute-45 half-time revision.
+pub fn render_half_time_prompt(ctx: bench.ports.HalfTimeContext) -> str {
+    let t = ctx.telemetry
+    let buf = std.bytes.Bytes.with_capacity(1_024)
+    buf.push_str("# TOUCHLINE HALF-TIME (MIN 45)\n")
+    buf.push_str("fixture=")
+    buf.push_u64(t.fixture_id.raw.to_u64())
+    buf.push_str(" score=")
+    buf.push_u64(t.home_goals.to_u64())
+    buf.push_byte('-')
+    buf.push_u64(t.away_goals.to_u64())
+    buf.push_str(" xg_milli=")
+    buf.push_u64(t.home_xg_milli.to_u64())
+    buf.push_byte('-')
+    buf.push_u64(t.away_xg_milli.to_u64())
+    buf.push_byte('\n')
+    buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
+    buf.push_str("{\"press\":null|\"...\",\"progression\":null|\"...\",\"focus\":null|\"...\",\"substitutions\":[{\"off_starter\":ID,\"on_bench\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"...\"}]}\n")
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Formats a concise 1-shot repair prompt citing the exact typed domain error from attempt #1.
+pub fn render_repair_prompt(original_prompt: str, err: bench.ports.AgentError) -> str {
+    let buf = std.bytes.Bytes.with_capacity(original_prompt.len() + 256)
+    buf.push_str(original_prompt)
+    buf.push_str("\n# REPAIR REQUIRED (FINAL ATTEMPT)\n")
+    buf.push_str("Previous response was rejected with error: $err\n")
+    buf.push_str("Fix the violation above and return ONLY valid raw JSON with no markdown code fences.\n")
+    std.text.from_utf8_lossy(buf)
+}

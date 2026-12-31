@@ -90,9 +90,34 @@ pub shareable service ManagerAgent {
     fn revise_half_time(ctx: HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { AgentError };
 }
 
+/// Outcome classification of a single external LLM decision attempt.
+@derive(Copy, Eq, Show)
+pub enum ParseOutcome {
+    FirstTryValid
+    RepairedValid
+    RejectedAfterRepair
+    TransportError
+}
+
+/// Canonical wide-event telemetry record emitted once per external LLM interaction.
+/// Never carries raw API keys or unredacted auth headers.
+@derive(Eq, Show)
+pub struct DecisionWideEvent {
+    pub trial_index: u32
+    pub phase: str
+    pub round: u8
+    pub http_status: u16
+    pub latency_micros: u64
+    pub prompt_tokens: u32
+    pub completion_tokens: u32
+    pub parse_outcome: ParseOutcome
+    pub error_tag: str
+}
+
 /// Narrow port for emitting canonical wide events without scattering log lines across business logic.
 pub shareable service TelemetrySink {
     fn emit_trial(event: TrialWideEvent);
+    fn emit_decision(event: DecisionWideEvent);
 }
 
 /// Verified 20-club league dataset ready to seed 100-season CRN benchmark campaigns.

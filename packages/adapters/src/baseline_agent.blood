@@ -107,4 +107,5 @@ pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
 /// Quiet telemetry sink used when summary-only CLI output is requested.
 pub layer SilentTelemetry: bench.ports.TelemetrySink {
     fn emit_trial(_event: bench.ports.TrialWideEvent) {}
+    fn emit_decision(_event: bench.ports.DecisionWideEvent) {}
 }

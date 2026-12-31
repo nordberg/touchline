@@ -114,6 +114,7 @@ priv layer StubHighPressAgent: bench.ports.ManagerAgent {
 
 priv layer NullTelemetry: bench.ports.TelemetrySink {
     fn emit_trial(_event: bench.ports.TrialWideEvent) {}
+    fn emit_decision(_event: bench.ports.DecisionWideEvent) {}
 }
 
 test "run_smoke_campaign produces identical 100-trial quantiles across repeated CRN runs" {

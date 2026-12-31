@@ -10,6 +10,30 @@ priv struct OutfieldSlotWire {
     role: str
 }
 
+/// Private JSON wire representation of a single declarative touchline rule.
+@derive(std.Json)
+priv struct TouchlineRuleWire {
+    from_minute: u8
+    to_minute: u8
+    score: str = "any_score"
+    trailing_goals: u8 = 1
+    red_card_filter: str = "any"
+    stamina_player_id: u32 = 0
+    stamina_below: u8 = 0
+    action: str
+    next_press: str = ""
+    next_progression: str = ""
+    next_focus: str = ""
+    off_starter: u32 = 0
+    on_bench: u32 = 0
+    row: u8 = 1
+    channel: u8 = 2
+    role: str = "box_to_box"
+    player_a: u32 = 0
+    player_b: u32 = 0
+    reposition_player: u32 = 0
+}
+
 /// Private JSON wire representation of a match plan payload from an LLM response.
 @derive(std.Json)
 priv struct MatchPlanWire {
@@ -19,6 +43,46 @@ priv struct MatchPlanWire {
     press: str
     progression: str
     focus: str
+    rules: Vec<TouchlineRuleWire> = []
+}
+
+@derive(std.Json)
+priv struct HalfTimeSubWire {
+    off_starter: u32
+    on_bench: u32
+    row: u8
+    channel: u8
+    role: str
+}
+
+@derive(std.Json)
+priv struct HalfTimePlanWire {
+    press: str = ""
+    progression: str = ""
+    focus: str = ""
+    substitutions: Vec<HalfTimeSubWire> = []
+}
+
+@derive(std.Json)
+priv struct WeeklyDirectiveWire {
+    focus: str
+    intensity: str
+    rested_players: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct TransferOrderItemWire {
+    kind: str
+    player_id: u32
+    fee: i64 = 0
+    weekly_wage: i64 = 0
+    years: u8 = 3
+    role: str = "squad_rotation"
+}
+
+@derive(std.Json)
+priv struct TransferOrdersWire {
+    orders: Vec<TransferOrderItemWire> = []
 }
 
 priv fn parse_press_wire(raw: str) -> sim.tactics.PressRegime fails { bench.ports.AgentError } {
@@ -67,35 +131,152 @@ priv fn parse_role_wire(raw: str) -> sim.domain.OutfieldRole fails { bench.ports
     }
 }
 
-/// Boundary parser: decodes raw untrusted JSON bytes from an LLM response into a private wire DTO
-/// and immediately parses it into a refined `sim.tactics.VerifiedMatchPlan`.
+priv fn parse_score_wire(raw: str, trailing_goals: u8) -> sim.tactics.ScoreCondition fails { bench.ports.AgentError } {
+    match raw {
+        "any_score" => .AnyScore
+        "trailing" => .Trailing
+        "level" => .Level
+        "leading" => .Leading
+        "trailing_by_at_least" => .TrailingByAtLeast { goals: trailing_goals }
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown score condition: $raw" }
+    }
+}
+
+priv fn parse_red_card_wire(raw: str) -> sim.tactics.RedCardCondition fails { bench.ports.AgentError } {
+    match raw {
+        "any" => .Any
+        "team_reduced" => .TeamReduced
+        "opponent_reduced" => .OpponentReduced
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown red_card_filter: $raw" }
+    }
+}
+
+priv fn parse_zone_wire(row_raw: u8, ch_raw: u8) -> sim.domain.PitchZone fails { bench.ports.AgentError } {
+    let .Some(row) = sim.domain.PitchRow.check(row_raw) else {
+        fail bench.ports.AgentError.MalformedPayload { detail: "pitch row out of range 0..3" }
+    }
+    let .Some(channel) = sim.domain.PitchChannel.check(ch_raw) else {
+        fail bench.ports.AgentError.MalformedPayload { detail: "pitch channel out of range 0..4" }
+    }
+    sim.domain.PitchZone { row, channel }
+}
+
+priv fn parse_rule_wire(rw: TouchlineRuleWire) -> sim.tactics.TouchlineRule fails { bench.ports.AgentError } {
+    let .Some(from_minute) = sim.domain.MatchMinute.check(rw.from_minute) else {
+        fail bench.ports.AgentError.MalformedPayload { detail: "from_minute out of range 0..120" }
+    }
+    let .Some(to_minute) = sim.domain.MatchMinute.check(rw.to_minute) else {
+        fail bench.ports.AgentError.MalformedPayload { detail: "to_minute out of range 0..120" }
+    }
+    let score = parse_score_wire(rw.score, rw.trailing_goals)?
+    let red_card_filter = parse_red_card_wire(rw.red_card_filter)?
+    let stamina_below: Option<sim.tactics.StaminaThreshold> = if rw.stamina_player_id > 0 {
+        let .Some(pct) = sim.domain.Percentage.check(rw.stamina_below) else {
+            fail bench.ports.AgentError.MalformedPayload { detail: "stamina_below out of range 0..100" }
+        }
+        .Some(sim.tactics.StaminaThreshold {
+            player_id: sim.domain.PlayerId { raw: rw.stamina_player_id },
+            below: pct,
+        })
+    } else {
+        .None
+    }
+
+    let action: sim.tactics.TouchlineAction = match rw.action {
+        "shift_tactics" => .ShiftTactics {
+            next_profile: sim.tactics.TacticalProfile {
+                press: parse_press_wire(rw.next_press)?,
+                progression: parse_progression_wire(rw.next_progression)?,
+                focus: parse_focus_wire(rw.next_focus)?,
+            },
+        }
+        "substitute" => .Substitute {
+            off_starter: sim.domain.PlayerId { raw: rw.off_starter },
+            on_bench: sim.domain.PlayerId { raw: rw.on_bench },
+            zone: parse_zone_wire(rw.row, rw.channel)?,
+            role: parse_role_wire(rw.role)?,
+        }
+        "swap_roles" => .SwapRoles {
+            player_a: sim.domain.PlayerId { raw: rw.player_a },
+            player_b: sim.domain.PlayerId { raw: rw.player_b },
+        }
+        "remove_sent_off_slot" => .RemoveSentOffSlot {
+            reposition_player: sim.domain.PlayerId { raw: rw.reposition_player },
+            zone: parse_zone_wire(rw.row, rw.channel)?,
+            role: parse_role_wire(rw.role)?,
+        }
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown touchline action: ${rw.action}" }
+    }
+
+    sim.tactics.TouchlineRule {
+        condition: sim.tactics.TriggerCondition {
+            from_minute,
+            to_minute,
+            score,
+            red_card_filter,
+            stamina_below,
+        },
+        action,
+    }
+}
+
+priv fn parse_training_focus_wire(raw: str) -> sim.season.TrainingFocus fails { bench.ports.AgentError } {
+    match raw {
+        "tactical_cohesion" => .TacticalCohesion
+        "physical_conditioning" => .PhysicalConditioning
+        "attacking_patterns" => .AttackingPatterns
+        "defensive_shape" => .DefensiveShape
+        "active_recovery" => .ActiveRecovery
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown training focus: $raw" }
+    }
+}
+
+priv fn parse_training_intensity_wire(raw: str) -> sim.season.TrainingIntensity fails { bench.ports.AgentError } {
+    match raw {
+        "low" => .Low
+        "standard" => .Standard
+        "high" => .High
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown training intensity: $raw" }
+    }
+}
+
+priv fn parse_squad_role_wire(raw: str) -> sim.domain.SquadRole fails { bench.ports.AgentError } {
+    match raw {
+        "star_player" => .StarPlayer
+        "first_team" => .FirstTeam
+        "squad_rotation" => .SquadRotation
+        "youth_prospect" => .YouthProspect
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown squad role: $raw" }
+    }
+}
+
+/// Boundary parser: decodes raw untrusted JSON from an LLM response into a private wire DTO
+/// (including up to 8 `TouchlineRule`s) and immediately parses it into `sim.tactics.VerifiedMatchPlan`.
 pub fn decode_and_parse_match_plan(
     squad: [sim.domain.Player],
     raw_json: str,
 ) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
     let dto = std.json.decode<MatchPlanWire>(raw_json) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid JSON syntax or shape" }
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid JSON syntax or shape (ensure raw JSON with no markdown fences)" }
     }
 
     let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(dto.outfield.len())
     for item in dto.outfield {
-        let .Some(row) = sim.domain.PitchRow.check(item.row) else {
-            fail bench.ports.AgentError.MalformedPayload { detail: "pitch row out of range 0..3" }
-        }
-        let .Some(channel) = sim.domain.PitchChannel.check(item.channel) else {
-            fail bench.ports.AgentError.MalformedPayload { detail: "pitch channel out of range 0..4" }
-        }
-        let role = parse_role_wire(item.role)?
         slots.push(sim.domain.OutfieldSlot {
             player_id: sim.domain.PlayerId { raw: item.player_id },
-            zone: sim.domain.PitchZone { row, channel },
-            role,
+            zone: parse_zone_wire(item.row, item.channel)?,
+            role: parse_role_wire(item.role)?,
         })
     }
 
     let bench = Vec.with_capacity<sim.domain.PlayerId>(dto.bench_ids.len())
     for id in dto.bench_ids {
         bench.push(sim.domain.PlayerId { raw: id })
+    }
+
+    let rules = Vec.with_capacity<sim.tactics.TouchlineRule>(dto.rules.len())
+    for rw in dto.rules {
+        rules.push(parse_rule_wire(rw)?)
     }
 
     let profile = sim.tactics.TacticalProfile {
@@ -111,10 +292,226 @@ pub fn decode_and_parse_match_plan(
             bench: move bench,
         },
         profile,
-        rules: [],
+        rules: move rules,
     }
 
     sim.tactics.parse_match_plan(squad, move draft) catch {
         e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+    }
+}
+
+/// Boundary parser for Minute-45 half-time revisions.
+pub fn decode_and_parse_half_time_plan(
+    roster: sim.tactics.ActiveMatchRoster,
+    raw_json: str,
+) -> sim.match_engine.VerifiedHalfTimePlan fails { bench.ports.AgentError } {
+    let dto = std.json.decode<HalfTimePlanWire>(raw_json) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid half-time JSON syntax or shape" }
+    }
+
+    let next_profile: Option<sim.tactics.TacticalProfile> = if !dto.press.is_empty() {
+        .Some(sim.tactics.TacticalProfile {
+            press: parse_press_wire(dto.press)?,
+            progression: parse_progression_wire(dto.progression)?,
+            focus: parse_focus_wire(dto.focus)?,
+        })
+    } else {
+        .None
+    }
+
+    let subs = Vec.with_capacity<sim.match_engine.RawHalfTimeSub>(dto.substitutions.len())
+    for sw in dto.substitutions {
+        subs.push(sim.match_engine.RawHalfTimeSub {
+            off_starter: sim.domain.PlayerId { raw: sw.off_starter },
+            on_bench: sim.domain.PlayerId { raw: sw.on_bench },
+            zone: parse_zone_wire(sw.row, sw.channel)?,
+            role: parse_role_wire(sw.role)?,
+        })
+    }
+
+    sim.match_engine.parse_half_time_plan(
+        roster,
+        sim.match_engine.RawHalfTimePlan {
+            next_profile,
+            substitutions: move subs,
+        },
+    ) catch {
+        e => fail bench.ports.AgentError.InvalidHalfTimePlan { cause: e }
+    }
+}
+
+/// Boundary parser for weekly training directives.
+pub fn decode_and_parse_weekly_directive(
+    club: sim.domain.VerifiedClub,
+    raw_json: str,
+) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+    let dto = std.json.decode<WeeklyDirectiveWire>(raw_json) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid weekly directive JSON syntax or shape" }
+    }
+
+    let rested = Vec.with_capacity<sim.domain.PlayerId>(dto.rested_players.len())
+    for id in dto.rested_players {
+        rested.push(sim.domain.PlayerId { raw: id })
+    }
+
+    let focus = parse_training_focus_wire(dto.focus)?
+    let intensity = parse_training_intensity_wire(dto.intensity)?
+    sim.season.parse_weekly_directive(
+        club,
+        sim.season.RawWeeklyDirective {
+            focus,
+            intensity,
+            rested_players: move rested,
+        },
+    ) catch {
+        e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+    }
+}
+
+/// Boundary parser for transfer window orders.
+pub fn decode_and_parse_transfer_orders(
+    phase: sim.season.SeasonPhase,
+    club: sim.domain.VerifiedClub,
+    raw_json: str,
+) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+    let dto = std.json.decode<TransferOrdersWire>(raw_json) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid transfer orders JSON syntax or shape" }
+    }
+
+    let raw_orders = Vec.with_capacity<sim.season.RawTransferOrder>(dto.orders.len())
+    for item in dto.orders {
+        let pid = sim.domain.PlayerId { raw: item.player_id }
+        let ord: sim.season.RawTransferOrder = match item.kind {
+            "bid_for_player" => .BidForPlayer {
+                player_id: pid,
+                fee: sim.domain.MoneyEur { raw: item.fee },
+                offered_weekly_wage: sim.domain.MoneyEur { raw: item.weekly_wage },
+                years: item.years,
+                role: parse_squad_role_wire(item.role)?,
+            }
+            "list_for_sale" => .ListForSale {
+                player_id: pid,
+                asking_price: sim.domain.MoneyEur { raw: item.fee },
+            }
+            "release_or_sell" => .ReleaseOrSell { player_id: pid }
+            "renew_contract" => .RenewContract {
+                player_id: pid,
+                new_weekly_wage: sim.domain.MoneyEur { raw: item.weekly_wage },
+                years: item.years,
+                role: parse_squad_role_wire(item.role)?,
+            }
+            _ => fail bench.ports.AgentError.MalformedPayload { detail: "unknown transfer order kind: ${item.kind}" }
+        }
+        raw_orders.push(ord)
+    }
+
+    sim.season.parse_transfer_orders(phase, club, raw_orders) catch {
+        e => fail bench.ports.AgentError.InvalidTransferOrder { cause: e }
+    }
+}
+
+/// Metadata attached to `DecisionWideEvent` emission inside `execute_with_single_repair`.
+@derive(Eq, Show)
+pub struct DecisionMeta {
+    pub trial_index: u32
+    pub phase: str
+    pub round: u8
+}
+
+/// Bounded 1-shot repair protocol:
+/// 1. Calls `call_llm(prompt)` and parses the response with `parse`.
+/// 2. On `MalformedPayload` or domain `Invalid*` rejection, formats a 1-shot repair prompt citing
+///    the typed error and calls `call_llm(repair_prompt)` once more.
+/// 3. Emits a canonical `DecisionWideEvent` (`FirstTryValid`, `RepairedValid`, `RejectedAfterRepair`,
+///    or `TransportError`) and fails closed if attempt #2 fails.
+pub fn execute_with_single_repair<T>(
+    meta: DecisionMeta,
+    prompt: str,
+    call_llm: str -> Result<str, bench.ports.AgentError>,
+    parse: str -> Result<T, bench.ports.AgentError>,
+) -> T needs { bench.ports.TelemetrySink } fails { bench.ports.AgentError } {
+    let raw1 = match call_llm(prompt) {
+        .Ok(s) => s
+        .Err(e) => {
+            bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                trial_index: meta.trial_index,
+                phase: meta.phase.clone(),
+                round: meta.round,
+                http_status: 0,
+                latency_micros: 0,
+                prompt_tokens: (prompt.len() / 4).to_u32(),
+                completion_tokens: 0,
+                parse_outcome: .TransportError,
+                error_tag: "$e",
+            })
+            fail e
+        }
+    }
+
+    match parse(raw1) {
+        .Ok(val) => {
+            bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                trial_index: meta.trial_index,
+                phase: meta.phase.clone(),
+                round: meta.round,
+                http_status: 200,
+                latency_micros: 0,
+                prompt_tokens: (prompt.len() / 4).to_u32(),
+                completion_tokens: (raw1.len() / 4).to_u32(),
+                parse_outcome: .FirstTryValid,
+                error_tag: "",
+            })
+            return val
+        }
+        .Err(err1) => {
+            let repair_prompt = render_repair_prompt(prompt, err1)
+            let raw2 = match call_llm(repair_prompt) {
+                .Ok(s) => s
+                .Err(e) => {
+                    bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                        trial_index: meta.trial_index,
+                        phase: meta.phase.clone(),
+                        round: meta.round,
+                        http_status: 0,
+                        latency_micros: 0,
+                        prompt_tokens: (repair_prompt.len() / 4).to_u32(),
+                        completion_tokens: 0,
+                        parse_outcome: .TransportError,
+                        error_tag: "$e",
+                    })
+                    fail e
+                }
+            }
+            match parse(raw2) {
+                .Ok(val2) => {
+                    bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                        trial_index: meta.trial_index,
+                        phase: meta.phase.clone(),
+                        round: meta.round,
+                        http_status: 200,
+                        latency_micros: 0,
+                        prompt_tokens: (repair_prompt.len() / 4).to_u32(),
+                        completion_tokens: (raw2.len() / 4).to_u32(),
+                        parse_outcome: .RepairedValid,
+                        error_tag: "",
+                    })
+                    return val2
+                }
+                .Err(err2) => {
+                    bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                        trial_index: meta.trial_index,
+                        phase: meta.phase.clone(),
+                        round: meta.round,
+                        http_status: 200,
+                        latency_micros: 0,
+                        prompt_tokens: (repair_prompt.len() / 4).to_u32(),
+                        completion_tokens: (raw2.len() / 4).to_u32(),
+                        parse_outcome: .RejectedAfterRepair,
+                        error_tag: "$err2",
+                    })
+                    fail err2
+                }
+            }
+        }
     }
 }

@@ -1,43 +1,45 @@
 namespace adapters.wire
 
 priv fn test_squad() -> Vec<sim.domain.Player> {
-    let squad = Vec.with_capacity<sim.domain.Player>(14)
-    squad.push(sim.domain.Player {
-        id: sim.domain.PlayerId { raw: 1 },
-        is_goalkeeper: true,
-        defending: 70,
-        passing: 70,
-        finishing: 35,
-        pressing: 55,
-        pace: 62,
-        goalkeeping: 84,
-        stamina: 95,
-        morale: 82,
-        availability: .Available,
-        age: 26,
-        composure: 70,
-        aerial: 70,
-        tactical_iq: 70,
-        yellow_cards_accumulated: 0,
-        preferred_foot: .Right,
-    })
-    for id in 2u32..=14u32 {
+    let squad = Vec.with_capacity<sim.domain.Player>(20)
+    for id in 1u32..=2u32 {
+        squad.push(sim.domain.Player {
+            id: sim.domain.PlayerId { raw: id },
+            is_goalkeeper: true,
+            age: 26,
+            defending: 70,
+            passing: 70,
+            finishing: 35,
+            pressing: 55,
+            pace: 62,
+            goalkeeping: 84,
+            composure: 70,
+            aerial: 70,
+            tactical_iq: 70,
+            stamina: 95,
+            morale: 82,
+            availability: .Available,
+            yellow_cards_accumulated: 0,
+            preferred_foot: .Right,
+        })
+    }
+    for id in 3u32..=20u32 {
         squad.push(sim.domain.Player {
             id: sim.domain.PlayerId { raw: id },
             is_goalkeeper: false,
+            age: 25,
             defending: 76,
             passing: 78,
             finishing: 75,
             pressing: 79,
             pace: 77,
             goalkeeping: 18,
-            stamina: 90,
-            morale: 80,
-            availability: .Available,
-            age: 26,
             composure: 70,
             aerial: 70,
             tactical_iq: 70,
+            stamina: 90,
+            morale: 80,
+            availability: .Available,
             yellow_cards_accumulated: 0,
             preferred_foot: .Right,
         })
@@ -45,39 +47,87 @@ priv fn test_squad() -> Vec<sim.domain.Player> {
     squad
 }
 
-test "decode_and_parse_match_plan converts valid JSON wire payload into VerifiedMatchPlan" {
-    let payload = """
+priv fn test_club() -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad = test_squad()
+    let contracts = Vec.with_capacity<sim.domain.Contract>(squad.len())
+    for p in squad {
+        contracts.push(sim.domain.Contract {
+            player_id: p.id,
+            weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+            years_remaining: 3,
+            role: .FirstTeam,
+            release_clause: .None,
+        })
+    }
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: 1 },
+        name: "Wire Test FC",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 10_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 75,
+    })?
+}
+
+priv fn valid_match_plan_json() -> str {
+    """
     {
       "goalkeeper_id": 1,
       "outfield": [
-        {"player_id": 2, "row": 0, "channel": 0, "role": "full_back"},
-        {"player_id": 3, "row": 0, "channel": 1, "role": "center_back"},
-        {"player_id": 4, "row": 0, "channel": 3, "role": "center_back"},
-        {"player_id": 5, "row": 0, "channel": 4, "role": "full_back"},
-        {"player_id": 6, "row": 1, "channel": 2, "role": "holding_mid"},
-        {"player_id": 7, "row": 1, "channel": 1, "role": "box_to_box"},
-        {"player_id": 8, "row": 2, "channel": 3, "role": "playmaker"},
-        {"player_id": 9, "row": 2, "channel": 0, "role": "winger"},
-        {"player_id": 10, "row": 2, "channel": 4, "role": "inside_forward"},
-        {"player_id": 11, "row": 3, "channel": 2, "role": "striker"}
+        {"player_id": 3, "row": 0, "channel": 0, "role": "full_back"},
+        {"player_id": 4, "row": 0, "channel": 1, "role": "center_back"},
+        {"player_id": 5, "row": 0, "channel": 3, "role": "center_back"},
+        {"player_id": 6, "row": 0, "channel": 4, "role": "full_back"},
+        {"player_id": 7, "row": 1, "channel": 2, "role": "holding_mid"},
+        {"player_id": 8, "row": 1, "channel": 1, "role": "box_to_box"},
+        {"player_id": 9, "row": 2, "channel": 3, "role": "playmaker"},
+        {"player_id": 10, "row": 2, "channel": 0, "role": "winger"},
+        {"player_id": 11, "row": 2, "channel": 4, "role": "inside_forward"},
+        {"player_id": 12, "row": 3, "channel": 2, "role": "striker"}
       ],
-      "bench_ids": [12, 13],
+      "bench_ids": [13, 14, 15, 16, 17, 18],
       "press": "high_press",
       "progression": "vertical_counter",
-      "focus": "half_spaces"
+      "focus": "half_spaces",
+      "rules": [
+        {
+          "from_minute": 60,
+          "to_minute": 90,
+          "score": "trailing",
+          "action": "substitute",
+          "off_starter": 12,
+          "on_bench": 13,
+          "row": 3,
+          "channel": 2,
+          "role": "striker"
+        },
+        {
+          "from_minute": 75,
+          "to_minute": 90,
+          "score": "leading",
+          "action": "shift_tactics",
+          "next_press": "low_block",
+          "next_progression": "patient_possession",
+          "next_focus": "balanced_width"
+        }
+      ]
     }
     """
-    let plan = decode_and_parse_match_plan(test_squad(), payload)?
-    assert plan.lineup_view().goalkeeper() == sim.domain.PlayerId { raw: 1 }
-    assert plan.initial_profile().press == .HighPress
 }
 
-test "decode_and_parse_match_plan rejects out-of-bounds pitch row at adapter boundary" {
+test "decode_and_parse_match_plan decodes full TouchlineRuleWire arrays and rejects out-of-bounds pitch row" {
+    let squad = test_squad()
+    let plan = decode_and_parse_match_plan(squad, valid_match_plan_json())?
+    assert plan.lineup_view().goalkeeper() == sim.domain.PlayerId { raw: 1 }
+    assert plan.initial_profile().press == .HighPress
+    assert plan.rules_slice().len() == 2
+
     let bad_row_payload = """
     {
       "goalkeeper_id": 1,
       "outfield": [
-        {"player_id": 2, "row": 9, "channel": 0, "role": "full_back"}
+        {"player_id": 3, "row": 9, "channel": 0, "role": "full_back"}
       ],
       "bench_ids": [],
       "press": "high_press",
@@ -85,6 +135,173 @@ test "decode_and_parse_match_plan rejects out-of-bounds pitch row at adapter bou
       "focus": "half_spaces"
     }
     """
-    let res = try decode_and_parse_match_plan(test_squad(), bad_row_payload)
+    let res = try decode_and_parse_match_plan(squad, bad_row_payload)
     assert res is .Err(bench.ports.AgentError.MalformedPayload { .. })
+}
+
+test "decode_and_parse_weekly_directive, transfer_orders, and half_time_plan enforce domain invariants" {
+    let club = test_club()?
+    let dir = decode_and_parse_weekly_directive(
+        club,
+        "{\"focus\":\"tactical_cohesion\",\"intensity\":\"standard\",\"rested_players\":[3,4]}",
+    )?
+    assert dir.focus() == .TacticalCohesion
+    assert dir.rested_slice().len() == 2
+
+    // Over-budget transfer bid fails with InvalidTransferOrder.
+    let over_budget = """
+    {
+      "orders": [
+        {"kind": "bid_for_player", "player_id": 9001, "fee": 50000000, "weekly_wage": 20000, "years": 3, "role": "first_team"}
+      ]
+    }
+    """
+    let bad_bid = try decode_and_parse_transfer_orders(.SummerWindow { week: 1 }, club, over_budget)
+    assert bad_bid is .Err(bench.ports.AgentError.InvalidTransferOrder { cause: sim.season.TransferParseError.InsufficientBudget { .. } })
+
+    // Valid transfer bid succeeds.
+    let ok_bid = """
+    {
+      "orders": [
+        {"kind": "bid_for_player", "player_id": 9001, "fee": 5000000, "weekly_wage": 20000, "years": 3, "role": "first_team"}
+      ]
+    }
+    """
+    let orders = decode_and_parse_transfer_orders(.SummerWindow { week: 1 }, club, ok_bid)?
+    assert orders.len() == 1
+
+    // Half-time plan decodes against live Minute-45 roster.
+    let squad = test_squad()
+    let plan = decode_and_parse_match_plan(squad, valid_match_plan_json())?
+    let roster = sim.tactics.ActiveMatchRoster.from_plan(squad, plan)
+    let ht = decode_and_parse_half_time_plan(
+        roster,
+        "{\"press\":\"low_block\",\"progression\":\"vertical_counter\",\"focus\":\"central_through\",\"substitutions\":[{\"off_starter\":12,\"on_bench\":13,\"row\":3,\"channel\":2,\"role\":\"striker\"}]}",
+    )?
+    assert ht.substitutions_slice().len() == 1
+}
+
+test "prompt renderers are deterministic and stay strictly under 1,800 input tokens (< 6,500 chars)" {
+    let club = test_club()?
+    let m_ctx = bench.ports.MatchContext {
+        trial_index: 0,
+        fixture_id: sim.domain.FixtureId { raw: 1 },
+        managed_club: sim.domain.ClubId { raw: 1 },
+        opponent_club: sim.domain.ClubId { raw: 2 },
+        is_home: true,
+        squad: club.squad_view().to_vec(),
+        opponent_last_press: .HighPress,
+    }
+    let mp1 = render_match_prompt(m_ctx)
+    let mp2 = render_match_prompt(m_ctx)
+    assert mp1 == mp2
+    assert mp1.len() < 6_500
+    assert mp1.contains("ID|GK|DEF|PAS")
+
+    let w_ctx = bench.ports.TrainingContext {
+        trial_index: 0,
+        round: 5,
+        load: .Normal,
+        club: club.clone(),
+    }
+    let wp = render_weekly_prompt(w_ctx)
+    assert wp.len() < 6_500
+
+    let t_ctx = bench.ports.TransferContext {
+        trial_index: 0,
+        phase: .SummerWindow { week: 1 },
+        club,
+        listings: [],
+    }
+    let tp = render_transfer_prompt(t_ctx)
+    assert tp.len() < 6_500
+}
+
+test "execute_with_single_repair recovers on attempt 2 for markdown-fenced, duplicate-ID, and 6-sub payloads, and fails closed when attempt 2 also fails" {
+    let squad = test_squad()
+    let valid_json = valid_match_plan_json()
+    let fenced_json = "```json\n${valid_json}\n```"
+    let six_sub_json = """
+    {
+      "goalkeeper_id": 1,
+      "outfield": [
+        {"player_id": 3, "row": 0, "channel": 0, "role": "full_back"},
+        {"player_id": 4, "row": 0, "channel": 1, "role": "center_back"},
+        {"player_id": 5, "row": 0, "channel": 3, "role": "center_back"},
+        {"player_id": 6, "row": 0, "channel": 4, "role": "full_back"},
+        {"player_id": 7, "row": 1, "channel": 2, "role": "holding_mid"},
+        {"player_id": 8, "row": 1, "channel": 1, "role": "box_to_box"},
+        {"player_id": 9, "row": 2, "channel": 3, "role": "playmaker"},
+        {"player_id": 10, "row": 2, "channel": 0, "role": "winger"},
+        {"player_id": 11, "row": 2, "channel": 4, "role": "inside_forward"},
+        {"player_id": 12, "row": 3, "channel": 2, "role": "striker"}
+      ],
+      "bench_ids": [13, 14, 15, 16, 17, 18],
+      "press": "high_press",
+      "progression": "vertical_counter",
+      "focus": "half_spaces",
+      "rules": [
+        {"from_minute": 55, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 3, "on_bench": 13, "row": 0, "channel": 0, "role": "full_back"},
+        {"from_minute": 56, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 4, "on_bench": 14, "row": 0, "channel": 1, "role": "center_back"},
+        {"from_minute": 57, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 5, "on_bench": 15, "row": 0, "channel": 3, "role": "center_back"},
+        {"from_minute": 58, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 6, "on_bench": 16, "row": 0, "channel": 4, "role": "full_back"},
+        {"from_minute": 59, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 7, "on_bench": 17, "row": 1, "channel": 2, "role": "holding_mid"},
+        {"from_minute": 60, "to_minute": 90, "score": "any_score", "action": "substitute", "off_starter": 8, "on_bench": 18, "row": 1, "channel": 1, "role": "box_to_box"}
+      ]
+    }
+    """
+
+    provide { adapters.baseline.SilentTelemetry } {
+        // Case 1: Markdown-fenced attempt #1 -> repaired on attempt #2.
+        let calls_fenced: u32 = 0
+        let plan1 = execute_with_single_repair(
+            DecisionMeta { trial_index: 0, phase: "match", round: 1 },
+            "initial prompt",
+            { p =>
+                calls_fenced += 1
+                if calls_fenced == 1 {
+                    .Ok(fenced_json.clone())
+                } else {
+                    assert p.contains("REPAIR REQUIRED")
+                    .Ok(valid_json.clone())
+                }
+            },
+            { raw => try decode_and_parse_match_plan(squad, raw) },
+        )?
+        assert calls_fenced == 2
+        assert plan1.rules_slice().len() == 2
+
+        // Case 2: 6-substitution attempt #1 -> repaired on attempt #2 citing TooManyPlannedSubstitutions.
+        let calls_6sub: u32 = 0
+        let plan2 = execute_with_single_repair(
+            DecisionMeta { trial_index: 0, phase: "match", round: 2 },
+            "initial prompt",
+            { p =>
+                calls_6sub += 1
+                if calls_6sub == 1 {
+                    .Ok(six_sub_json.clone())
+                } else {
+                    assert p.contains("TooManyPlannedSubstitutions")
+                    .Ok(valid_json.clone())
+                }
+            },
+            { raw => try decode_and_parse_match_plan(squad, raw) },
+        )?
+        assert calls_6sub == 2
+        assert plan2.lineup_view().goalkeeper() == sim.domain.PlayerId { raw: 1 }
+
+        // Case 3: Both attempt #1 and attempt #2 broken -> fails closed after exactly 2 calls.
+        let calls_fail: u32 = 0
+        let failed = try execute_with_single_repair(
+            DecisionMeta { trial_index: 0, phase: "match", round: 3 },
+            "initial prompt",
+            { _p =>
+                calls_fail += 1
+                .Ok(six_sub_json.clone())
+            },
+            { raw => try decode_and_parse_match_plan(squad, raw) },
+        )
+        assert calls_fail == 2
+        assert failed is .Err(bench.ports.AgentError.InvalidMatchPlan { cause: sim.tactics.MatchPlanParseError.TooManyPlannedSubstitutions { .. } })
+    }
 }
