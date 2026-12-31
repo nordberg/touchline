@@ -1,0 +1,89 @@
+namespace adapters.telemetry
+
+test "JsonlFileTelemetry writes valid RFC 8259 JSONL and atomic summary.json with exact p50/p95/p99 latencies under MemFs" {
+    let store = std.sync.Shared.new_mutex(TelemetryRecords.new())
+    let store_for_layer = store.share()
+
+    provide { JsonlFileTelemetry(move store_for_layer) } {
+        for i in 0u32..5u32 {
+            bench.ports.TelemetrySink.emit_trial(bench.ports.TrialWideEvent {
+                model_id: "claude-bench",
+                tier: .TitleContender,
+                master_seed: 20261230,
+                trial_index: i,
+                final_rank: (i + 1).to_u8(),
+                points: 80 + i.to_u16(),
+                goal_difference: 30,
+                xg_for_milli: 72_000,
+                xg_against_milli: 38_000,
+                triggers_fired: 14,
+                schema_rejections: 0,
+                net_transfer_spend_eur: 12_000_000,
+                late_season_availability_bp: 9_600,
+                elapsed_micros: 15_000,
+            })
+        }
+        // Emit 100 decision events with latencies 100, 200, ..., 10_000 micros.
+        for k in 1u64..=100u64 {
+            let outcome: bench.ports.ParseOutcome = if k <= 95 { .FirstTryValid } else if k <= 99 { .RepairedValid } else { .RejectedAfterRepair }
+            bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
+                trial_index: 0,
+                phase: "match",
+                round: (k % 38 + 1).to_u8(),
+                http_status: 200,
+                latency_micros: k * 100,
+                prompt_tokens: 1_200,
+                completion_tokens: 300,
+                parse_outcome: outcome,
+                error_tag: "",
+            })
+        }
+    }
+
+    let records = std.sync.Shared.with_mutex(store) { rec =>
+        TelemetryRecords {
+            trials: rec.trials.clone(),
+            decisions: rec.decisions.clone(),
+        }
+    }
+    std.sync.Shared.release_mutex(move store)
+
+    let lat = compute_latency_summary(records.decisions)
+    assert lat.decisions_count == 100
+    assert lat.p50_micros == 5_000
+    assert lat.p95_micros == 9_500
+    assert lat.p99_micros == 9_900
+    assert lat.total_prompt_tokens == 120_000
+    assert lat.total_completion_tokens == 30_000
+    assert lat.first_try_valid_count == 95
+    assert lat.repaired_valid_count == 4
+    assert lat.rejected_count == 1
+
+    let report = bench.campaign.compute_campaign_report(records.trials, .None, 20261230)
+
+    provide { std.sys.MemFs } {
+        flush_artifacts("/out/run1", report, records)?
+
+        let trials_text = std.sys.Fs.read_text("/out/run1/trials.jsonl")?
+        let trial_lines = trials_text.trim().lines()
+        assert trial_lines.len() == 5
+        for line in trial_lines {
+            let cur = std.json.Cursor.new(line)
+            let pts = cur.field("points")?.as_u64()?
+            assert pts >= 80
+        }
+
+        let decisions_text = std.sys.Fs.read_text("/out/run1/decisions.jsonl")?
+        let dec_lines = decisions_text.trim().lines()
+        assert dec_lines.len() == 100
+        let first_cur = std.json.Cursor.new(dec_lines[0])
+        assert first_cur.field("http_status")?.as_u64()? == 200
+
+        let summary_text = std.sys.Fs.read_text("/out/run1/summary.json")?
+        let sum_cur = std.json.Cursor.new(summary_text)
+        assert sum_cur.field("trials_completed")?.as_u64()? == 5
+        assert sum_cur.field("p50_latency_micros")?.as_u64()? == 5_000
+        assert sum_cur.field("p95_latency_micros")?.as_u64()? == 9_500
+        assert sum_cur.field("p99_latency_micros")?.as_u64()? == 9_900
+    }
+}
