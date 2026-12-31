@@ -406,9 +406,13 @@ pub fn step_transfer_week(
     report
 }
 
-/// Advances one `MatchWeek` (`round 1..=38`): runs weekly training for all 20 clubs, simulates all
-/// 10 fixtures using keyed `Fixture` CRN streams, updates standings, head-to-head table, and
-/// player conditions, and transitions to the next `SeasonPhase`.
+/// Advances one `MatchWeek` (`round 1..=38`):
+/// 1. Simulates all 10 fixtures using keyed `Fixture` CRN streams against the exact current squad
+///    availability (zero stale pre-training snapshots), updating standings, head-to-head table,
+///    and post-match stamina/cards/injuries.
+/// 2. Runs the post-match weekly recovery & training microcycle (between `round` and `round + 1`)
+///    using the fresh match result and minutes played so any training injuries or recoveries take
+///    effect before the next round's lineup is selected.
 pub fn step_match_week(
     mut state: SeasonState,
     managed_club: Option<sim.domain.ClubId>,
@@ -423,41 +427,7 @@ pub fn step_match_week(
         }
     }
 
-    let load: sim.rivals.ScheduleLoad = if round % 5 == 0 { .Congested } else { .Normal }
-
-    // Step 1: Weekly training, injury recovery, and morale for all 20 clubs.
-    for i in 0u64..LEAGUE_CLUB_COUNT {
-        let cid = state.clubs[i].id()
-        let train_rng = sim.rng.derive_stream(
-            state.seed,
-            state.trial_index,
-            .TrainingInjury,
-            round.to_u64() * 32 + cid.raw.to_u64(),
-        )
-        let is_managed = managed_club is .Some(mc) && mc == cid
-        if is_managed && managed_directive is .Some(dir) {
-            let _ = apply_weekly_training(
-                mut state.clubs[i],
-                dir,
-                state.last_results[i],
-                state.last_minutes[i],
-                mut train_rng,
-            )
-        } else {
-            let r_dir = sim.rivals.rival_weekly_directive(state.clubs[i], state.archetypes[i], load) catch {
-                e => fail SeasonError.RivalDirectiveFailed { club_id: cid, cause: e }
-            }
-            let _ = apply_weekly_training(
-                mut state.clubs[i],
-                r_dir,
-                state.last_results[i],
-                state.last_minutes[i],
-                mut train_rng,
-            )
-        }
-    }
-
-    // Step 2: Simulate all 10 fixtures for this round.
+    // Step 1: Simulate all 10 fixtures for this round against current verified squad availability.
     let base_idx = (round.to_u64() - 1) * FIXTURES_PER_ROUND
     let summaries = Vec.with_capacity<sim.match_engine.MatchSummary>(FIXTURES_PER_ROUND)
     let neutral_profile = sim.tactics.TacticalProfile {
@@ -535,6 +505,41 @@ pub fn step_match_week(
             report.away_players,
             report.away_injuries,
         )
+    }
+
+    // Step 2: Post-match recovery, weekly training, injury rolls, and morale before next round.
+    if round < 38 {
+        let load: sim.rivals.ScheduleLoad = if (round + 1) % 5 == 0 { .Congested } else { .Normal }
+        for i in 0u64..LEAGUE_CLUB_COUNT {
+            let cid = state.clubs[i].id()
+            let train_rng = sim.rng.derive_stream(
+                state.seed,
+                state.trial_index,
+                .TrainingInjury,
+                round.to_u64() * 32 + cid.raw.to_u64(),
+            )
+            let is_managed = managed_club is .Some(mc) && mc == cid
+            if is_managed && managed_directive is .Some(dir) {
+                let _ = apply_weekly_training(
+                    mut state.clubs[i],
+                    dir,
+                    state.last_results[i],
+                    state.last_minutes[i],
+                    mut train_rng,
+                )
+            } else {
+                let r_dir = sim.rivals.rival_weekly_directive(state.clubs[i], state.archetypes[i], load) catch {
+                    e => fail SeasonError.RivalDirectiveFailed { club_id: cid, cause: e }
+                }
+                let _ = apply_weekly_training(
+                    mut state.clubs[i],
+                    r_dir,
+                    state.last_results[i],
+                    state.last_minutes[i],
+                    mut train_rng,
+                )
+            }
+        }
     }
 
     let next_phase: SeasonPhase = if round < 19 {

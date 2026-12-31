@@ -130,3 +130,41 @@ test "full 38-round 20-club season obeys exact match, goal, and win/loss/draw co
     assert 2 * total_won + total_drawn == 760
     assert total_gf > 400
 }
+
+test "step_match_week runs matchday before post-match training so cohesion and recovery carry into next round" {
+    let clubs = Vec.with_capacity<sim.domain.VerifiedClub>(20)
+    for i in 1u16..=20u16 {
+        clubs.push(league_test_club(i)?)
+    }
+    let state = SeasonState.init(
+        move clubs,
+        league_archetypes(),
+        TransferMarketPool.new([]),
+        sim.domain.SeasonSeed { raw: 2026_1231 },
+        0,
+    )?
+    // Advance through 4 summer transfer weeks into Round 1.
+    let empty_orders: [VerifiedTransferOrder; 0] = []
+    for _ in 0..4 {
+        let _ = step_transfer_week(mut state, .None, empty_orders)?
+    }
+    assert state.phase() == .MatchWeek { round: 1 }
+
+    let club1 = state.clubs_view()[0]
+    let coh_before: u8 = club1.tactical_cohesion()
+    let dir = parse_weekly_directive(
+        club1,
+        RawWeeklyDirective { focus: .TacticalCohesion, intensity: .Standard, rested_players: [] },
+    )?
+    let plan = sim.rivals.rival_match_plan(
+        club1,
+        .HighPressPossessor,
+        sim.tactics.TacticalProfile { press: .MidBlock, progression: .BalancedBuild, focus: .BalancedWidth },
+    )?
+    let rep = step_match_week(mut state, .Some(club1.id()), .Some(move dir), .Some(move plan))?
+    assert rep.next_phase == .MatchWeek { round: 2 }
+
+    // Post-match TacticalCohesion training updated club 1's cohesion before Round 2 begins.
+    let coh_after: u8 = state.clubs_view()[0].tactical_cohesion()
+    assert coh_after > coh_before
+}
