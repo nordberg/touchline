@@ -1,0 +1,139 @@
+namespace adapters.tui
+
+/// Messages emitted by the live benchmark monitor TUI.
+@derive(Copy, Eq, Show)
+pub enum MonitorMsg {
+    Quit
+    ToggleTierFilter
+}
+
+/// Live state rendered by the 100-season benchmark monitor dashboard.
+pub struct MonitorState {
+    pub model_id: str
+    pub tier: bench.ports.ScenarioTier
+    pub target_trials: u32
+    pub report: bench.campaign.CampaignReport
+    pub latency: adapters.telemetry.LatencySummary
+    pub points_histogram: [u32; 5]
+}
+
+priv fn tier_label(tier: bench.ports.ScenarioTier) -> str {
+    match tier {
+        .TitleContender => "TitleContender"
+        .MidTablePush => "MidTablePush"
+        .RelegationCrisis => "RelegationCrisis"
+    }
+}
+
+/// Builds a `MonitorState` snapshot from completed trial events, optional baseline trials, and
+/// decision latency telemetry. All histogram buckets and compliance rates are derived from facts.
+pub fn MonitorState.from_runs(
+    model_id: str,
+    tier: bench.ports.ScenarioTier,
+    target_trials: u32,
+    trials: [bench.ports.TrialWideEvent],
+    baseline_trials: Option<[bench.ports.TrialWideEvent]>,
+    decisions: [bench.ports.DecisionWideEvent],
+    seed: u64,
+) -> MonitorState {
+    let report = bench.campaign.compute_campaign_report(trials, baseline_trials, seed)
+    let latency = adapters.telemetry.compute_latency_summary(decisions)
+    let hist: [u32; 5] = [0; 5]
+    for ev in trials {
+        let b: u64 = if ev.points < 40 {
+            0
+        } else if ev.points < 55 {
+            1
+        } else if ev.points < 70 {
+            2
+        } else if ev.points < 85 {
+            3
+        } else {
+            4
+        }
+        hist[b] += 1
+    }
+    MonitorState {
+        model_id: model_id.clone(),
+        tier,
+        target_trials,
+        report: move report,
+        latency: move latency,
+        points_histogram: hist,
+    }
+}
+
+priv fn compliance_pct(lat: adapters.telemetry.LatencySummary) -> u64 {
+    if lat.decisions_count == 0 { return 100 }
+    ((lat.first_try_valid_count + lat.repaired_valid_count) * 100) / lat.decisions_count
+}
+
+priv fn ascii_bar(count: u32, max_count: u32, max_cells: u64) -> str {
+    if max_count == 0 || count == 0 { return "" }
+    let filled = std.num.min((count.to_u64() * max_cells) / max_count.to_u64(), max_cells)
+    let n = if filled == 0 { 1u64 } else { filled }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        buf.push_byte('#')
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+/// Renders the retained-frame integer benchmark monitor dashboard into `v`.
+/// Sized to fit cleanly at both `80x24` and `120x40` with zero overflow or overlap.
+pub fn render_monitor_view(mut v: tui.View<MonitorMsg>, state: MonitorState) {
+    let completed = state.report.trials_completed
+    let target = if state.target_trials == 0 { 1 } else { state.target_trials }
+    let permille: u16 = std.num.min((completed.to_u64() * 1_000) / target.to_u64(), 1_000u64).to_u16()
+
+    let delta_line: str = if state.report.delta_points_ci is .Some(ci) {
+        let d_whole = ci.mean_milli / 1_000
+        let lo_whole = ci.lower_95_milli / 1_000
+        let hi_whole = ci.upper_95_milli / 1_000
+        "DeltaPts: ${d_whole} (95% CI [${lo_whole}, ${hi_whole}])"
+    } else {
+        "DeltaPts: baseline pending"
+    }
+
+    let comp = compliance_pct(state.latency)
+    let max_bucket: u32 = 1
+    for i in 0u64..5u64 {
+        if state.points_histogram[i] > max_bucket {
+            max_bucket = state.points_histogram[i]
+        }
+    }
+
+    let bucket_labels: [str; 5] = ["00-39", "40-54", "55-69", "70-84", "85+  "]
+
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { v =>
+        tui.kit.status_bar(
+            mut v,
+            "mon_header",
+            "TOUCHLINE BENCH | ${state.model_id} | ${tier_label(state.tier)}",
+            "Trials ${completed}/${state.target_trials}",
+        )
+
+        tui.kit.panel(mut v, "mon_progress", "Campaign Progress", tui.Box { width: .Fill }) { v =>
+            v.progress(tui.ProgressOptions { width: .Fill, permille })
+            v.text("P10=${state.report.p10_points}  P50=${state.report.p50_points}  P90=${state.report.p90_points}  Mean=${state.report.mean_points_milli / 1_000}pts  ${delta_line}")
+        }
+
+        tui.kit.panel(mut v, "mon_hist", "Points Distribution", tui.Box { width: .Fill }) { v =>
+            for i in 0u64..5u64 {
+                let cnt = state.points_histogram[i]
+                let bar = ascii_bar(cnt, max_bucket, 24)
+                v.text("${bucket_labels[i]} | ${bar} (${cnt})")
+            }
+        }
+
+        tui.kit.panel(mut v, "mon_llm", "Reliability & LLM Latency", tui.Box { width: .Fill }) { v =>
+            v.text("Compliance=${comp}%  Rejections=${state.report.total_schema_rejections}  Triggers=${state.report.total_triggers_fired}")
+            v.text("Latency(us): p50=${state.latency.p50_micros}  p95=${state.latency.p95_micros}  p99=${state.latency.p99_micros}")
+        }
+
+        tui.kit.key_hints(mut v, "mon_hints", [
+            tui.kit.KeyHint { key: "q", label: "Quit" },
+            tui.kit.KeyHint { key: "t", label: "Tier" },
+        ])
+    }
+}

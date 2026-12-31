@@ -9,6 +9,6 @@ Package {
     deps: [
         Dep { name: "sim", caps: [] },
         Dep { name: "bench", caps: [] },
-        Dep { name: "adapters", caps: [.Clock, .Fs, .Net, .Env, .Process, .Stdio, .Random, .Scheduler] },
+        Dep { name: "adapters", caps: [.Clock, .Fs, .Net, .Env, .Process, .Stdio, .Random, .Scheduler], allow_ffi: true },
     ]
 }

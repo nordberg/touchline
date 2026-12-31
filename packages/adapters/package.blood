@@ -10,5 +10,6 @@ Package {
         Dep { name: "bench", caps: [] },
         Dep { name: "ratelimit", source: .Blood },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
     ]
 }

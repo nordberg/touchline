@@ -1,0 +1,95 @@
+namespace adapters.tui
+
+priv fn sample_monitor_state() -> MonitorState {
+    let trials: Vec<bench.ports.TrialWideEvent> = []
+    let base: Vec<bench.ports.TrialWideEvent> = []
+    for i in 0u32..25u32 {
+        let pts: u16 = 52 + ((i * 3) % 40).to_u16()
+        let base_pts: u16 = 46 + ((i * 3) % 40).to_u16()
+        trials.push(bench.ports.TrialWideEvent {
+            model_id: "claude-opus-5.5",
+            tier: .TitleContender,
+            master_seed: 20261230,
+            trial_index: i,
+            final_rank: if pts >= 80 { 1 } else { 4 },
+            points: pts,
+            goal_difference: 24,
+            xg_for_milli: 68_000,
+            xg_against_milli: 39_000,
+            triggers_fired: 12,
+            schema_rejections: 0,
+            net_transfer_spend_eur: 8_000_000,
+            late_season_availability_bp: 9_400,
+            elapsed_micros: 12_000,
+        })
+        base.push(bench.ports.TrialWideEvent {
+            model_id: "baseline",
+            tier: .TitleContender,
+            master_seed: 20261230,
+            trial_index: i,
+            final_rank: 5,
+            points: base_pts,
+            goal_difference: 15,
+            xg_for_milli: 60_000,
+            xg_against_milli: 44_000,
+            triggers_fired: 10,
+            schema_rejections: 0,
+            net_transfer_spend_eur: 5_000_000,
+            late_season_availability_bp: 9_100,
+            elapsed_micros: 10_000,
+        })
+    }
+    let decisions: Vec<bench.ports.DecisionWideEvent> = [
+        bench.ports.DecisionWideEvent {
+            trial_index: 0,
+            phase: "match",
+            round: 1,
+            http_status: 200,
+            latency_micros: 420_000,
+            prompt_tokens: 1_100,
+            completion_tokens: 240,
+            parse_outcome: .FirstTryValid,
+            error_tag: "",
+        },
+        bench.ports.DecisionWideEvent {
+            trial_index: 0,
+            phase: "match",
+            round: 2,
+            http_status: 200,
+            latency_micros: 610_000,
+            prompt_tokens: 1_150,
+            completion_tokens: 260,
+            parse_outcome: .RepairedValid,
+            error_tag: "",
+        },
+    ]
+
+    MonitorState.from_runs(
+        "claude-opus-5.5",
+        .TitleContender,
+        100,
+        trials,
+        .Some(base),
+        decisions,
+        20261230,
+    )
+}
+
+test "benchmark monitor TUI renders cleanly with zero layout lint issues at 80x24 and 120x40" {
+    let state = sample_monitor_state()
+
+    let app80 = tui.TestApp.new<MonitorMsg>(80, 24)
+    let _ = app80.draw { v => render_monitor_view(mut v, state) }
+    let issues80 = tui.lint_layout(app80.rt.view.decl, app80.rt.laid)
+    assert issues80.len() == 0
+    assert app80.contains("claude-opus-5.5")
+    assert app80.contains("Trials 25/100")
+    assert app80.contains("Compliance=100%")
+
+    let app120 = tui.TestApp.new<MonitorMsg>(120, 40)
+    let _ = app120.draw { v => render_monitor_view(mut v, state) }
+    let issues120 = tui.lint_layout(app120.rt.view.decl, app120.rt.laid)
+    assert issues120.len() == 0
+    assert app120.contains("DeltaPts:")
+    assert app120.contains("p50=420000")
+}
