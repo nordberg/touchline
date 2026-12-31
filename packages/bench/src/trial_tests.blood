@@ -76,18 +76,13 @@ priv layer DeterministicTrialAgent: bench.ports.ManagerAgent {
         []
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        sim.rivals.rival_weekly_directive(ctx.club, .HighPressPossessor, ctx.load) catch {
-            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
-        }
-    }
-
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let squad = ctx.club.squad_view()
         let gk_opt: Option<sim.domain.PlayerId> = .None
         let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
         let bench_ids = Vec.with_capacity<sim.domain.PlayerId>(7)
         let zone = sim.domain.PitchZone { row: 1, channel: 2 }
-        for p in ctx.squad {
+        for p in squad {
             if !(p.availability is .Available) { continue }
             if p.is_goalkeeper && gk_opt.is_none() {
                 gk_opt = .Some(p.id)
@@ -100,8 +95,8 @@ priv layer DeterministicTrialAgent: bench.ports.ManagerAgent {
         let .Some(gk_id) = gk_opt else {
             fail bench.ports.AgentError.MalformedPayload { detail: "no fit gk" }
         }
-        sim.tactics.parse_match_plan(
-            ctx.squad,
+        let match_plan = sim.tactics.parse_match_plan(
+            squad,
             sim.tactics.RawMatchPlanDraft {
                 lineup: sim.domain.RawLineupDraft {
                     goalkeeper: gk_id,
@@ -118,6 +113,13 @@ priv layer DeterministicTrialAgent: bench.ports.ManagerAgent {
         ) catch {
             e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
         }
+        let training = sim.rivals.rival_weekly_directive(ctx.club, .HighPressPossessor, ctx.load) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+        bench.ports.MatchWeekDecision {
+            match_plan: move match_plan,
+            training: move training,
+        }
     }
 
     fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
@@ -130,11 +132,7 @@ priv layer FailingAgent: bench.ports.ManagerAgent {
         fail bench.ports.AgentError.MalformedPayload { detail: "bad transfer json" }
     }
 
-    fn plan_training_week(_ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        fail bench.ports.AgentError.MalformedPayload { detail: "bad training json" }
-    }
-
-    fn submit_match_plan(_ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    fn plan_match_week(_ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
         fail bench.ports.AgentError.TransportTimeout { elapsed_ms: 5_000 }
     }
 
@@ -158,14 +156,14 @@ test "run_full_season_trial is bit-exact deterministic across repeated runs of (
     }
 }
 
-test "run_full_season_trial fails closed and tallies schema_rejections when ManagerAgent errors" {
+test "run_full_season_trial fails closed and tallies 44 schema_rejections (6 transfer + 38 matchweek) when ManagerAgent errors" {
     let ds = make_trial_dataset()?
     let seed = sim.domain.SeasonSeed { raw: 20261230 }
 
     provide { FailingAgent, NullTelemetry } {
         let ev = run_full_season_trial("broken-llm", .MidTablePush, seed, 0, ds)?
-        // 6 transfer weeks + 38 training weeks + 38 match plans = 82 rejections!
-        assert ev.schema_rejections == 82
+        // 6 transfer weeks + 38 combined matchweeks = 44 total LLM decisions per season!
+        assert ev.schema_rejections == 44
         assert ev.final_rank >= 1 && ev.final_rank <= 20
     }
 }

@@ -33,7 +33,7 @@ priv fn clone_listings(listings: [sim.season.MarketListing]) -> Vec<sim.season.M
     out
 }
 
-/// Fail-closed emergency fallback plan used when `ManagerAgent.submit_match_plan` returns an error:
+/// Fail-closed emergency fallback plan used when `ManagerAgent.plan_match_week` returns an error:
 /// selects a legal lowest-morale XI with zero touchline triggers so parse failures incur a real
 /// sporting penalty without trapping the benchmark campaign.
 priv fn emergency_assistant_plan(
@@ -180,7 +180,7 @@ pub fn run_full_season_trial(
                 continue(step_guard + 1)
             }
             .MatchWeek { round } => {
-                let load: sim.rivals.ScheduleLoad = if round % 5 == 0 { .Congested } else { .Normal }
+                let load: sim.rivals.ScheduleLoad = if (round + 1) % 5 == 0 { .Congested } else { .Normal }
                 let maybe_dir: Option<sim.season.VerifiedWeeklyDirective> = .None
                 let maybe_plan: Option<sim.tactics.VerifiedMatchPlan> = .None
 
@@ -189,20 +189,6 @@ pub fn run_full_season_trial(
                     if round >= 25 {
                         late_avail_sum += club_availability_bp(club_snap)
                         late_avail_samples += 1
-                    }
-
-                    let t_ctx = bench.ports.TrainingContext {
-                        trial_index,
-                        round,
-                        load,
-                        club: club_snap.clone(),
-                    }
-                    maybe_dir = match try bench.ports.ManagerAgent.plan_training_week(t_ctx) {
-                        .Ok(d) => .Some(move d)
-                        .Err(_) => {
-                            schema_rejections += 1
-                            safe_fallback_directive(club_snap)
-                        }
                     }
 
                     if find_round_fixture_for_club(state.schedule_view(), round, managed_club) is .Some(fx) {
@@ -215,20 +201,26 @@ pub fn run_full_season_trial(
                                 .MidBlock
                             }
 
-                        let m_ctx = bench.ports.MatchContext {
+                        let mw_ctx = bench.ports.MatchWeekContext {
                             trial_index,
+                            round,
+                            load,
                             fixture_id: fx.id,
                             managed_club,
                             opponent_club,
                             is_home,
-                            squad: club_snap.squad_view().to_vec(),
+                            club: club_snap.clone(),
                             opponent_last_press: opp_press,
                         }
-                        maybe_plan = match try bench.ports.ManagerAgent.submit_match_plan(m_ctx) {
-                            .Ok(p) => .Some(move p)
+                        match move (try bench.ports.ManagerAgent.plan_match_week(mw_ctx)) {
+                            .Ok(dec) => {
+                                maybe_plan = .Some(move dec.match_plan)
+                                maybe_dir = .Some(move dec.training)
+                            }
                             .Err(_) => {
                                 schema_rejections += 1
-                                emergency_assistant_plan(club_snap.squad_view())
+                                maybe_plan = emergency_assistant_plan(club_snap.squad_view())
+                                maybe_dir = safe_fallback_directive(club_snap)
                             }
                         }
                     }

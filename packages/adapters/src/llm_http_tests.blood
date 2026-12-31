@@ -77,9 +77,9 @@ test "build_chat_request sets provider auth headers and never leaks Redacted sec
     assert anth_req.headers.get("anthropic-version") == .Some("2023-06-01")
 }
 
-test "HttpLlmAgent executes hermetic stubbed weekly directive request and translates timeouts without leaking secrets" {
+test "HttpLlmAgent executes hermetic stubbed combined matchweek request and translates timeouts without leaking secrets" {
     let secret = "sk-do-not-leak-me-42"
-    let ok_body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"focus\":\"tactical_cohesion\",\"intensity\":\"standard\",\"rested_players\":[3]}"}}]}"#
+    let ok_body = r#"{"choices":[{"message":{"role":"assistant","content":"{\"goalkeeper_id\":1,\"outfield\":[{\"player_id\":3,\"row\":0,\"channel\":0,\"role\":\"full_back\"},{\"player_id\":4,\"row\":0,\"channel\":1,\"role\":\"center_back\"},{\"player_id\":5,\"row\":0,\"channel\":3,\"role\":\"center_back\"},{\"player_id\":6,\"row\":0,\"channel\":4,\"role\":\"full_back\"},{\"player_id\":7,\"row\":1,\"channel\":2,\"role\":\"holding_mid\"},{\"player_id\":8,\"row\":1,\"channel\":1,\"role\":\"box_to_box\"},{\"player_id\":9,\"row\":2,\"channel\":3,\"role\":\"playmaker\"},{\"player_id\":10,\"row\":2,\"channel\":0,\"role\":\"winger\"},{\"player_id\":11,\"row\":2,\"channel\":4,\"role\":\"inside_forward\"},{\"player_id\":12,\"row\":3,\"channel\":2,\"role\":\"striker\"}],\"bench_ids\":[13,14],\"press\":\"high_press\",\"progression\":\"vertical_counter\",\"focus\":\"half_spaces\",\"rules\":[],\"training_focus\":\"tactical_cohesion\",\"training_intensity\":\"standard\",\"rested_players\":[3]}"}}]}"#
     let stub_ok = http.ClientStubConfig {
         routes: [],
         chunk_size: 0,
@@ -107,15 +107,21 @@ test "HttpLlmAgent executes hermetic stubbed weekly directive request and transl
         http.Client.Stub(move stub_ok),
         HttpLlmAgent(move cfg),
     } {
-        let dir = bench.ports.ManagerAgent.plan_training_week(bench.ports.TrainingContext {
+        let dec = bench.ports.ManagerAgent.plan_match_week(bench.ports.MatchWeekContext {
             trial_index: 0,
             round: 1,
             load: .Normal,
+            fixture_id: sim.domain.FixtureId { raw: 1 },
+            managed_club: sim.domain.ClubId { raw: 1 },
+            opponent_club: sim.domain.ClubId { raw: 2 },
+            is_home: true,
             club: club.clone(),
+            opponent_last_press: .MidBlock,
         })?
-        assert dir.focus() == .TacticalCohesion
-        assert dir.intensity() == .Standard
-        assert dir.rested_slice().len() == 1
+        assert dec.match_plan.lineup_view().goalkeeper() == sim.domain.PlayerId { raw: 1 }
+        assert dec.training.focus() == .TacticalCohesion
+        assert dec.training.intensity() == .Standard
+        assert dec.training.rested_slice().len() == 1
         assert http.ClientStubCtrl.request_count() == 1
     }
 
@@ -140,11 +146,16 @@ test "HttpLlmAgent executes hermetic stubbed weekly directive request and transl
         http.Client.Stub(move stub_timeout),
         HttpLlmAgent(move cfg_t),
     } {
-        let res = try bench.ports.ManagerAgent.plan_training_week(bench.ports.TrainingContext {
+        let res = try bench.ports.ManagerAgent.plan_match_week(bench.ports.MatchWeekContext {
             trial_index: 0,
             round: 2,
             load: .Normal,
+            fixture_id: sim.domain.FixtureId { raw: 2 },
+            managed_club: sim.domain.ClubId { raw: 1 },
+            opponent_club: sim.domain.ClubId { raw: 3 },
+            is_home: false,
             club: club.clone(),
+            opponent_last_press: .HighPress,
         })
         assert res is .Err(bench.ports.AgentError.TransportTimeout { .. })
         if res is .Err(e) {

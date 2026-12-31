@@ -15,15 +15,26 @@ pub enum HalfTimeMode {
     InteractiveHalfTime
 }
 
-/// Pre-match observation snapshot presented to the benchmarked manager agent.
-pub struct MatchContext {
+/// Unified matchweek observation snapshot presented to the benchmarked manager agent.
+/// Contains exact post-training squad availability, cohesion, fixture metadata, and next-week
+/// schedule load so the agent returns both the match plan and post-match training directive in
+/// one turn (44 calls/season instead of 82).
+pub struct MatchWeekContext {
     pub trial_index: u32
+    pub round: u8
+    pub load: sim.rivals.ScheduleLoad
     pub fixture_id: sim.domain.FixtureId
     pub managed_club: sim.domain.ClubId
     pub opponent_club: sim.domain.ClubId
     pub is_home: bool
-    pub squad: Vec<sim.domain.Player>
+    pub club: sim.domain.VerifiedClub
     pub opponent_last_press: sim.tactics.PressRegime
+}
+
+/// Combined verified matchday plan and post-match weekly training directive.
+pub struct MatchWeekDecision {
+    pub match_plan: sim.tactics.VerifiedMatchPlan
+    pub training: sim.season.VerifiedWeeklyDirective
 }
 
 /// Transfer-window decision context presented during `SummerWindow` and `WinterWindow`.
@@ -32,14 +43,6 @@ pub struct TransferContext {
     pub phase: sim.season.SeasonPhase
     pub club: sim.domain.VerifiedClub
     pub listings: Vec<sim.season.MarketListing>
-}
-
-/// Weekly training decision context presented before each matchweek.
-pub struct TrainingContext {
-    pub trial_index: u32
-    pub round: u8
-    pub load: sim.rivals.ScheduleLoad
-    pub club: sim.domain.VerifiedClub
 }
 
 /// Minute-45 half-time telemetry snapshot for optional interactive half-time revisions.
@@ -85,8 +88,7 @@ pub struct TrialWideEvent {
 /// (wired to an LLM HTTP layer in benchmark runs, a baseline heuristic in calibration, or TUI input in play mode).
 pub shareable service ManagerAgent {
     fn plan_transfer_week(ctx: TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { AgentError };
-    fn plan_training_week(ctx: TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { AgentError };
-    fn submit_match_plan(ctx: MatchContext) -> sim.tactics.VerifiedMatchPlan fails { AgentError };
+    fn plan_match_week(ctx: MatchWeekContext) -> MatchWeekDecision fails { AgentError };
     fn revise_half_time(ctx: HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { AgentError };
 }
 

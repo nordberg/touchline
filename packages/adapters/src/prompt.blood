@@ -52,37 +52,27 @@ priv fn push_squad_table(mut buf: std.bytes.Bytes, squad: [sim.domain.Player]) {
     }
 }
 
-/// Deterministic, token-compact prompt (< 1,800 tokens) for a pre-match `VerifiedMatchPlan`.
-pub fn render_match_prompt(ctx: bench.ports.MatchContext) -> str {
+/// Deterministic, token-compact prompt (< 1,800 tokens) requesting both the matchday
+/// `VerifiedMatchPlan` and the post-match `VerifiedWeeklyDirective` in a single LLM turn.
+pub fn render_match_week_prompt(ctx: bench.ports.MatchWeekContext) -> str {
     let buf = std.bytes.Bytes.with_capacity(2_048)
-    buf.push_str("# TOUCHLINE MATCH PLAN\n")
-    buf.push_str("fixture=")
+    buf.push_str("# TOUCHLINE MATCHWEEK\n")
+    buf.push_str("round=")
+    buf.push_u64(ctx.round.to_u64())
+    buf.push_str(" fixture=")
     buf.push_u64(ctx.fixture_id.raw.to_u64())
     buf.push_str(" club=")
     buf.push_u64(ctx.managed_club.raw.to_u64())
     buf.push_str(" opp=")
     buf.push_u64(ctx.opponent_club.raw.to_u64())
     buf.push_str(if ctx.is_home { " venue=HOME" } else { " venue=AWAY" })
-    buf.push_str(" opp_press=${ctx.opponent_last_press}\n")
-    push_squad_table(mut buf, ctx.squad)
-    buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
-    buf.push_str("{\"goalkeeper_id\":ID,\"outfield\":[{\"player_id\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"center_back|full_back|wing_back|holding_mid|box_to_box|playmaker|winger|inside_forward|striker\"}],\"bench_ids\":[ID...],\"press\":\"low_block|mid_block|high_press|counter_press\",\"progression\":\"patient_possession|balanced_build|vertical_counter|direct_channel\",\"focus\":\"left_overload|half_spaces|central_through|right_overload|balanced_width\",\"rules\":[...]}\n")
-    std.text.from_utf8_lossy(buf)
-}
-
-/// Deterministic, token-compact prompt for a weekly training directive.
-pub fn render_weekly_prompt(ctx: bench.ports.TrainingContext) -> str {
-    let buf = std.bytes.Bytes.with_capacity(1_536)
-    buf.push_str("# TOUCHLINE WEEKLY TRAINING\n")
-    buf.push_str("round=")
-    buf.push_u64(ctx.round.to_u64())
-    buf.push_str(" load=${ctx.load} cohesion=")
+    buf.push_str(" opp_press=${ctx.opponent_last_press} next_load=${ctx.load} cohesion=")
     let coh: u8 = ctx.club.tactical_cohesion()
     buf.push_u64(coh.to_u64())
     buf.push_byte('\n')
     push_squad_table(mut buf, ctx.club.squad_view())
     buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
-    buf.push_str("{\"focus\":\"tactical_cohesion|physical_conditioning|attacking_patterns|defensive_shape|active_recovery\",\"intensity\":\"low|standard|high\",\"rested_players\":[ID...]}\n")
+    buf.push_str("{\"goalkeeper_id\":ID,\"outfield\":[{\"player_id\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"center_back|full_back|wing_back|holding_mid|box_to_box|playmaker|winger|inside_forward|striker\"}],\"bench_ids\":[ID...],\"press\":\"low_block|mid_block|high_press|counter_press\",\"progression\":\"patient_possession|balanced_build|vertical_counter|direct_channel\",\"focus\":\"left_overload|half_spaces|central_through|right_overload|balanced_width\",\"rules\":[...],\"training_focus\":\"tactical_cohesion|physical_conditioning|attacking_patterns|defensive_shape|active_recovery\",\"training_intensity\":\"low|standard|high\",\"rested_players\":[ID...]}\n")
     std.text.from_utf8_lossy(buf)
 }
 

@@ -70,6 +70,21 @@ priv struct WeeklyDirectiveWire {
     rested_players: Vec<u32> = []
 }
 
+/// Private JSON wire DTO for a combined matchday plan + post-match weekly training directive.
+@derive(std.Json)
+priv struct MatchWeekDecisionWire {
+    goalkeeper_id: u32
+    outfield: Vec<OutfieldSlotWire>
+    bench_ids: Vec<u32>
+    press: str
+    progression: str
+    focus: str
+    rules: Vec<TouchlineRuleWire> = []
+    training_focus: str = "tactical_cohesion"
+    training_intensity: str = "standard"
+    rested_players: Vec<u32> = []
+}
+
 @derive(std.Json)
 priv struct TransferOrderItemWire {
     kind: str
@@ -365,6 +380,78 @@ pub fn decode_and_parse_weekly_directive(
         },
     ) catch {
         e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+    }
+}
+
+/// Boundary parser for a combined matchday plan and post-match weekly training directive
+/// returned in a single LLM call.
+pub fn decode_and_parse_match_week_decision(
+    club: sim.domain.VerifiedClub,
+    raw_json: str,
+) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+    let dto = std.json.decode<MatchWeekDecisionWire>(raw_json) catch {
+        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid matchweek JSON syntax or shape (ensure raw JSON with no markdown fences)" }
+    }
+
+    let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(dto.outfield.len())
+    for item in dto.outfield {
+        slots.push(sim.domain.OutfieldSlot {
+            player_id: sim.domain.PlayerId { raw: item.player_id },
+            zone: parse_zone_wire(item.row, item.channel)?,
+            role: parse_role_wire(item.role)?,
+        })
+    }
+
+    let bench = Vec.with_capacity<sim.domain.PlayerId>(dto.bench_ids.len())
+    for id in dto.bench_ids {
+        bench.push(sim.domain.PlayerId { raw: id })
+    }
+
+    let rules = Vec.with_capacity<sim.tactics.TouchlineRule>(dto.rules.len())
+    for rw in dto.rules {
+        rules.push(parse_rule_wire(rw)?)
+    }
+
+    let profile = sim.tactics.TacticalProfile {
+        press: parse_press_wire(dto.press)?,
+        progression: parse_progression_wire(dto.progression)?,
+        focus: parse_focus_wire(dto.focus)?,
+    }
+
+    let draft = sim.tactics.RawMatchPlanDraft {
+        lineup: sim.domain.RawLineupDraft {
+            goalkeeper: sim.domain.PlayerId { raw: dto.goalkeeper_id },
+            outfield: move slots,
+            bench: move bench,
+        },
+        profile,
+        rules: move rules,
+    }
+
+    let match_plan = sim.tactics.parse_match_plan(club.squad_view(), move draft) catch {
+        e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+    }
+
+    let rested = Vec.with_capacity<sim.domain.PlayerId>(dto.rested_players.len())
+    for id in dto.rested_players {
+        rested.push(sim.domain.PlayerId { raw: id })
+    }
+    let t_focus = parse_training_focus_wire(dto.training_focus)?
+    let t_intensity = parse_training_intensity_wire(dto.training_intensity)?
+    let training = sim.season.parse_weekly_directive(
+        club,
+        sim.season.RawWeeklyDirective {
+            focus: t_focus,
+            intensity: t_intensity,
+            rested_players: move rested,
+        },
+    ) catch {
+        e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+    }
+
+    bench.ports.MatchWeekDecision {
+        match_plan: move match_plan,
+        training: move training,
     }
 }
 

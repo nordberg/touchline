@@ -228,23 +228,13 @@ pub layer HttpLlmAgent(move config: LlmEndpointConfig): bench.ports.ManagerAgent
         )?
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        let prompt = adapters.wire.render_weekly_prompt(ctx)
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let prompt = adapters.wire.render_match_week_prompt(ctx)
         adapters.wire.execute_with_single_repair(
-            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "training", round: ctx.round },
+            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "matchweek", round: ctx.round },
             prompt,
             { p => try pace_and_call_llm(config, limiter, p) },
-            { raw => try adapters.wire.decode_and_parse_weekly_directive(ctx.club, raw) },
-        )?
-    }
-
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
-        let prompt = adapters.wire.render_match_prompt(ctx)
-        adapters.wire.execute_with_single_repair(
-            adapters.wire.DecisionMeta { trial_index: ctx.trial_index, phase: "match", round: 0 },
-            prompt,
-            { p => try pace_and_call_llm(config, limiter, p) },
-            { raw => try adapters.wire.decode_and_parse_match_plan(ctx.squad, raw) },
+            { raw => try adapters.wire.decode_and_parse_match_week_decision(ctx.club, raw) },
         )?
     }
 

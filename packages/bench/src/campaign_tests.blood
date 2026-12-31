@@ -1,61 +1,59 @@
 namespace bench.campaign
 
-priv fn build_test_squad() -> Vec<sim.domain.Player> {
-    let squad = Vec.with_capacity<sim.domain.Player>(15)
-    squad.push(sim.domain.Player {
-        id: sim.domain.PlayerId { raw: 1 },
-        is_goalkeeper: true,
-        defending: 70,
-        passing: 70,
-        finishing: 40,
-        pressing: 60,
-        pace: 65,
-        goalkeeping: 82,
-        stamina: 95,
-        morale: 80,
-        availability: .Available,
-        age: 26,
-        composure: 70,
-        aerial: 70,
-        tactical_iq: 70,
-        yellow_cards_accumulated: 0,
-        preferred_foot: .Right,
-    })
-    for id in 2u32..=15u32 {
+priv fn build_test_club() -> sim.domain.VerifiedClub fails { sim.domain.ClubParseError } {
+    let squad = Vec.with_capacity<sim.domain.Player>(18)
+    let contracts = Vec.with_capacity<sim.domain.Contract>(18)
+    for id in 1u32..=18u32 {
+        let is_gk = id <= 2
         squad.push(sim.domain.Player {
             id: sim.domain.PlayerId { raw: id },
-            is_goalkeeper: false,
+            is_goalkeeper: is_gk,
+            age: 26,
             defending: 76,
             passing: 78,
             finishing: 77,
             pressing: 80,
             pace: 79,
-            goalkeeping: 20,
-            stamina: 90,
-            morale: 80,
-            availability: .Available,
-            age: 26,
+            goalkeeping: if is_gk { 82 } else { 20 },
             composure: 70,
             aerial: 70,
             tactical_iq: 70,
+            stamina: 90,
+            morale: 80,
+            availability: .Available,
             yellow_cards_accumulated: 0,
             preferred_foot: .Right,
         })
+        contracts.push(sim.domain.Contract {
+            player_id: sim.domain.PlayerId { raw: id },
+            weekly_wage: sim.domain.MoneyEur { raw: 20_000 },
+            years_remaining: 3,
+            role: .FirstTeam,
+            release_clause: .None,
+        })
     }
-    squad
+    sim.domain.parse_club(sim.domain.RawClubDraft {
+        id: sim.domain.ClubId { raw: 1 },
+        name: "Smoke FC",
+        squad: move squad,
+        transfer_budget: sim.domain.MoneyEur { raw: 20_000_000 },
+        weekly_wage_cap: sim.domain.MoneyEur { raw: 1_000_000 },
+        contracts: move contracts,
+        tactical_cohesion: 75,
+    })?
 }
 
 priv fn build_default_plan(squad: [sim.domain.Player]) -> sim.tactics.VerifiedMatchPlan fails { sim.tactics.MatchPlanParseError } {
     let outfield = Vec.with_capacity<sim.domain.OutfieldSlot>(10)
     let zone = sim.domain.PitchZone { row: 2, channel: 2 }
-    for i in 1u64..=10u64 {
+    for i in 2u64..=11u64 {
         outfield.push(sim.domain.OutfieldSlot {
             player_id: squad[i].id,
             zone,
             role: .BoxToBox,
         })
     }
-    let bench: Vec<sim.domain.PlayerId> = [squad[11].id, squad[12].id]
+    let bench: Vec<sim.domain.PlayerId> = [squad[12].id, squad[13].id]
     let rule = sim.tactics.TouchlineRule {
         condition: sim.tactics.TriggerCondition {
             from_minute: 60,
@@ -63,8 +61,8 @@ priv fn build_default_plan(squad: [sim.domain.Player]) -> sim.tactics.VerifiedMa
             score: .Trailing,
         },
         action: .Substitute {
-            off_starter: squad[10].id,
-            on_bench: squad[11].id,
+            off_starter: squad[11].id,
+            on_bench: squad[12].id,
             zone,
             role: .Striker,
         },
@@ -92,18 +90,19 @@ priv layer StubHighPressAgent: bench.ports.ManagerAgent {
         []
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        sim.season.parse_weekly_directive(
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let match_plan = build_default_plan(ctx.club.squad_view()) catch {
+            e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+        }
+        let training = sim.season.parse_weekly_directive(
             ctx.club,
             sim.season.RawWeeklyDirective { focus: .TacticalCohesion, intensity: .Standard, rested_players: [] },
         ) catch {
             e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
         }
-    }
-
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
-        build_default_plan(ctx.squad) catch {
-            e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+        bench.ports.MatchWeekDecision {
+            match_plan: move match_plan,
+            training: move training,
         }
     }
 
@@ -118,9 +117,9 @@ priv layer NullTelemetry: bench.ports.TelemetrySink {
 }
 
 test "run_smoke_campaign produces identical 100-trial quantiles across repeated CRN runs" {
-    let squad = build_test_squad()
-    let rival_plan = build_default_plan(squad)?
-    let rival_plan_2 = build_default_plan(squad)?
+    let club = build_test_club()?
+    let rival_plan = build_default_plan(club.squad_view())?
+    let rival_plan_2 = build_default_plan(club.squad_view())?
     let cfg_a = CampaignConfig {
         model_id: "stub-v1",
         tier: .TitleContender,
@@ -135,8 +134,8 @@ test "run_smoke_campaign produces identical 100-trial quantiles across repeated 
     }
 
     provide { StubHighPressAgent, NullTelemetry } {
-        let sum_a = run_smoke_campaign(cfg_a, squad, rival_plan)
-        let sum_b = run_smoke_campaign(cfg_b, squad, rival_plan_2)
+        let sum_a = run_smoke_campaign(cfg_a, club, rival_plan)
+        let sum_b = run_smoke_campaign(cfg_b, club, rival_plan_2)
         assert sum_a == sum_b
         assert sum_a.trials_completed == 100
         assert sum_a.total_schema_rejections == 0

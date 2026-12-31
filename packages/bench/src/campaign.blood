@@ -30,7 +30,7 @@ priv fn percentile_u16(sorted: [u16], pct: u64) -> u16 {
 /// 38-round full seasons in Phase 3 of the roadmap), recording one canonical wide event per trial.
 pub fn run_smoke_campaign(
     cfg: CampaignConfig,
-    managed_squad: [sim.domain.Player],
+    managed_club: sim.domain.VerifiedClub,
     rival_plan: sim.tactics.VerifiedMatchPlan,
 ) -> CampaignSummary needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } {
     let points_samples = Vec.with_capacity<u16>(cfg.trial_count.to_u64())
@@ -39,31 +39,33 @@ pub fn run_smoke_campaign(
 
     for t in 0u32..cfg.trial_count {
         let fixture_id = sim.domain.FixtureId { raw: 1 }
-        let ctx = bench.ports.MatchContext {
+        let ctx = bench.ports.MatchWeekContext {
             trial_index: t,
+            round: 1,
+            load: .Normal,
             fixture_id,
-            managed_club: sim.domain.ClubId { raw: 1 },
+            managed_club: managed_club.id(),
             opponent_club: sim.domain.ClubId { raw: 2 },
             is_home: true,
-            squad: managed_squad.to_vec(),
+            club: managed_club.clone(),
             opponent_last_press: rival_plan.initial_profile().press,
         }
 
-        let row = sim.season.StandingRow.zero(sim.domain.ClubId { raw: 1 })
+        let row = sim.season.StandingRow.zero(managed_club.id())
         let xg_for: u32 = 0
         let xg_against: u32 = 0
         let fired: u32 = 0
         let rejections: u32 = 0
 
-        let plan_res = try bench.ports.ManagerAgent.submit_match_plan(ctx)
-        if plan_res is .Ok(plan) {
+        let dec_res = try bench.ports.ManagerAgent.plan_match_week(ctx)
+        if dec_res is .Ok(dec) {
             let rng = sim.match_engine.derive_fixture_rng(cfg.master_seed, t, fixture_id)
             let report = sim.match_engine.simulate_fixture(
                 fixture_id,
-                managed_squad,
-                plan,
-                75,
-                managed_squad,
+                managed_club.squad_view(),
+                dec.match_plan,
+                managed_club.tactical_cohesion(),
+                managed_club.squad_view(),
                 rival_plan,
                 75,
                 mut rng,

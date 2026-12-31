@@ -249,10 +249,13 @@ pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
         sim.rivals.rival_transfer_orders(ctx.phase, ctx.club, .HighPressPossessor, pool, mut rng)
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let squad = ctx.club.squad_view()
+        let match_plan = select_heuristic_plan(squad, ctx.opponent_last_press)?
+
         let rested: Vec<sim.domain.PlayerId> = []
         let total_stam: u64 = 0
-        for p in ctx.club.squad_view() {
+        for p in squad {
             let s: u8 = p.stamina
             total_stam += s.to_u64()
             if s < 72 {
@@ -266,7 +269,7 @@ pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
             .TacticalCohesion
         }
         let intensity: sim.season.TrainingIntensity = if focus == .ActiveRecovery { .Low } else { .Standard }
-        sim.season.parse_weekly_directive(
+        let training = sim.season.parse_weekly_directive(
             ctx.club,
             sim.season.RawWeeklyDirective {
                 focus,
@@ -276,10 +279,11 @@ pub layer BaselineHeuristicAgent: bench.ports.ManagerAgent {
         ) catch {
             e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
         }
-    }
 
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
-        select_heuristic_plan(ctx.squad, ctx.opponent_last_press)?
+        bench.ports.MatchWeekDecision {
+            match_plan: move match_plan,
+            training: move training,
+        }
     }
 
     fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
@@ -313,23 +317,11 @@ pub layer StaticMidBlockAgent: bench.ports.ManagerAgent {
         []
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        sim.season.parse_weekly_directive(
-            ctx.club,
-            sim.season.RawWeeklyDirective {
-                focus: .DefensiveShape,
-                intensity: .Standard,
-                rested_players: [],
-            },
-        ) catch {
-            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
-        }
-    }
-
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let squad = ctx.club.squad_view()
         let gk_opt: Option<sim.domain.PlayerId> = .None
         let pool: Vec<sim.domain.Player> = []
-        for p in ctx.squad {
+        for p in squad {
             if !(p.availability is .Available) { continue }
             if p.is_goalkeeper && gk_opt.is_none() {
                 gk_opt = .Some(p.id)
@@ -383,8 +375,8 @@ pub layer StaticMidBlockAgent: bench.ports.ManagerAgent {
             bench.push(pool[i].id)
         }
 
-        sim.tactics.parse_match_plan(
-            ctx.squad,
+        let match_plan = sim.tactics.parse_match_plan(
+            squad,
             sim.tactics.RawMatchPlanDraft {
                 lineup: sim.domain.RawLineupDraft {
                     goalkeeper: gk_id,
@@ -401,6 +393,22 @@ pub layer StaticMidBlockAgent: bench.ports.ManagerAgent {
         ) catch {
             e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
         }
+
+        let training = sim.season.parse_weekly_directive(
+            ctx.club,
+            sim.season.RawWeeklyDirective {
+                focus: .DefensiveShape,
+                intensity: .Standard,
+                rested_players: [],
+            },
+        ) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+
+        bench.ports.MatchWeekDecision {
+            match_plan: move match_plan,
+            training: move training,
+        }
     }
 
     fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
@@ -416,20 +424,8 @@ pub layer RandomLegalAgent: bench.ports.ManagerAgent {
         []
     }
 
-    fn plan_training_week(ctx: bench.ports.TrainingContext) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-        sim.season.parse_weekly_directive(
-            ctx.club,
-            sim.season.RawWeeklyDirective {
-                focus: .PhysicalConditioning,
-                intensity: .High,
-                rested_players: [],
-            },
-        ) catch {
-            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
-        }
-    }
-
-    fn submit_match_plan(ctx: bench.ports.MatchContext) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
+    fn plan_match_week(ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        let squad = ctx.club.squad_view()
         let rng = sim.rng.derive_stream(
             sim.domain.SeasonSeed { raw: 0x5241_4E44 },
             ctx.trial_index,
@@ -438,7 +434,7 @@ pub layer RandomLegalAgent: bench.ports.ManagerAgent {
         )
         let gks: Vec<sim.domain.PlayerId> = []
         let outfield_ids: Vec<sim.domain.PlayerId> = []
-        for p in ctx.squad {
+        for p in squad {
             if !(p.availability is .Available) { continue }
             if p.is_goalkeeper {
                 gks.push(p.id)
@@ -502,8 +498,8 @@ pub layer RandomLegalAgent: bench.ports.ManagerAgent {
             _ => .BalancedWidth
         }
 
-        sim.tactics.parse_match_plan(
-            ctx.squad,
+        let match_plan = sim.tactics.parse_match_plan(
+            squad,
             sim.tactics.RawMatchPlanDraft {
                 lineup: sim.domain.RawLineupDraft {
                     goalkeeper: gk_id,
@@ -515,6 +511,22 @@ pub layer RandomLegalAgent: bench.ports.ManagerAgent {
             },
         ) catch {
             e => fail bench.ports.AgentError.InvalidMatchPlan { cause: e }
+        }
+
+        let training = sim.season.parse_weekly_directive(
+            ctx.club,
+            sim.season.RawWeeklyDirective {
+                focus: .PhysicalConditioning,
+                intensity: .High,
+                rested_players: [],
+            },
+        ) catch {
+            e => fail bench.ports.AgentError.InvalidWeeklyDirective { cause: e }
+        }
+
+        bench.ports.MatchWeekDecision {
+            match_plan: move match_plan,
+            training: move training,
         }
     }
 
