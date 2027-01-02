@@ -239,8 +239,14 @@ priv fn run_bench(
     seed_override: Option<u64>,
     out_dir_override: Option<str>,
 ) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
@@ -277,6 +283,27 @@ priv fn run_bench(
         }
     }
 
+    let live_endpoint_opt: Option<adapters.llm.LlmEndpointConfig> = match cfg.backend {
+        .BaselineHeuristic => .None
+        .LiveLlm { provider } => {
+            let .Some(raw_key) = std.sys.Env.var_non_empty(cfg.api_key_env) else {
+                std.sys.Stdio.eprintln("touchline: missing environment variable ${cfg.api_key_env} required for live LLM provider ${provider}")
+                return 2
+            }
+            let ep = adapters.llm.LlmEndpointConfig {
+                provider,
+                api_key: std.Redacted.new(move raw_key),
+                base_url: cfg.base_url.clone(),
+                model_id: cfg.model_id.clone(),
+                timeout_ms: cfg.timeout_ms,
+                max_requests_per_sec: cfg.max_requests_per_sec,
+                temperature_milli: 0,
+            }
+            if !write_stdout("live endpoint: ${ep.safe_summary()}\n") { return 1 }
+            .Some(move ep)
+        }
+    }
+
     let ds = provide { adapters.dataset.FsDatasetLoader } {
         bench.ports.DatasetSource.load_league(cfg.dataset_path)?
     } catch {
@@ -296,16 +323,31 @@ priv fn run_bench(
             master_seed: sim.domain.SeasonSeed { raw: cfg.seed },
             trial_count: cfg.trials,
         }
-        let out = provide {
-            adapters.baseline.BaselineHeuristicAgent,
-            adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
-        } {
-            bench.campaign.run_campaign(camp_cfg, ds, .None)?
-        } catch {
-            e => {
-                std.sync.Shared.release_mutex(move store)
-                std.sys.Stdio.eprintln("touchline: campaign failed: $e")
-                return 1
+
+        let out = if live_endpoint_opt is .Some(ep) {
+            provide {
+                adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
+            } {
+                adapters.llm.run_campaign_live(ep.clone(), camp_cfg, ds)?
+            } catch {
+                e => {
+                    std.sync.Shared.release_mutex(move store)
+                    std.sys.Stdio.eprintln("touchline: live campaign failed: $e")
+                    return 1
+                }
+            }
+        } else {
+            provide {
+                adapters.baseline.BaselineHeuristicAgent,
+                adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
+            } {
+                bench.campaign.run_campaign(camp_cfg, ds, .None)?
+            } catch {
+                e => {
+                    std.sync.Shared.release_mutex(move store)
+                    std.sys.Stdio.eprintln("touchline: campaign failed: $e")
+                    return 1
+                }
             }
         }
 
@@ -365,7 +407,12 @@ priv fn run_play_summary(tier_raw: str, seed_raw: u64) -> u8 needs { std.sys.Fs,
 priv fn run_cli() -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
     std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
     std.sys.Stdio,
     std.tasks.Tasks,
 } {

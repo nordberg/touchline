@@ -265,13 +265,31 @@ priv fn parse_squad_role_wire(raw: str) -> sim.domain.SquadRole fails { bench.po
     }
 }
 
+/// Extracts the outermost JSON object `{ ... }` from an LLM reply so responses wrapped in
+/// markdown code fences (` ```json ... ``` `) or brief preamble text decode cleanly, while
+/// non-object payloads pass straight through to strict `std.json.decode` rejection.
+pub fn extract_json_object(raw: str) -> str {
+    let trimmed = std.text.trim(raw)
+    let .Ok(start) = try std.text.find(trimmed, "{") else { return trimmed }
+    let .Ok(end) = try std.text.rfind(trimmed, "}") else { return trimmed }
+    if end < start {
+        return trimmed
+    }
+    let buf = std.bytes.Bytes.with_capacity(end - start + 1)
+    for i in start..=end {
+        buf.push_byte(std.text.byte(trimmed, i))
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
 /// Boundary parser: decodes raw untrusted JSON from an LLM response into a private wire DTO
 /// (including up to 8 `TouchlineRule`s) and immediately parses it into `sim.tactics.VerifiedMatchPlan`.
 pub fn decode_and_parse_match_plan(
     squad: [sim.domain.Player],
     raw_json: str,
 ) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
-    let dto = std.json.decode<MatchPlanWire>(raw_json) catch {
+    let clean = extract_json_object(raw_json)
+    let dto = std.json.decode<MatchPlanWire>(clean) catch {
         _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid JSON syntax or shape (ensure raw JSON with no markdown fences)" }
     }
 
@@ -320,7 +338,8 @@ pub fn decode_and_parse_half_time_plan(
     roster: sim.tactics.ActiveMatchRoster,
     raw_json: str,
 ) -> sim.match_engine.VerifiedHalfTimePlan fails { bench.ports.AgentError } {
-    let dto = std.json.decode<HalfTimePlanWire>(raw_json) catch {
+    let clean = extract_json_object(raw_json)
+    let dto = std.json.decode<HalfTimePlanWire>(clean) catch {
         _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid half-time JSON syntax or shape" }
     }
 
@@ -360,7 +379,8 @@ pub fn decode_and_parse_weekly_directive(
     club: sim.domain.VerifiedClub,
     raw_json: str,
 ) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
-    let dto = std.json.decode<WeeklyDirectiveWire>(raw_json) catch {
+    let clean = extract_json_object(raw_json)
+    let dto = std.json.decode<WeeklyDirectiveWire>(clean) catch {
         _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid weekly directive JSON syntax or shape" }
     }
 
@@ -389,7 +409,8 @@ pub fn decode_and_parse_match_week_decision(
     club: sim.domain.VerifiedClub,
     raw_json: str,
 ) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
-    let dto = std.json.decode<MatchWeekDecisionWire>(raw_json) catch {
+    let clean = extract_json_object(raw_json)
+    let dto = std.json.decode<MatchWeekDecisionWire>(clean) catch {
         _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid matchweek JSON syntax or shape (ensure raw JSON with no markdown fences)" }
     }
 
@@ -461,7 +482,8 @@ pub fn decode_and_parse_transfer_orders(
     club: sim.domain.VerifiedClub,
     raw_json: str,
 ) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
-    let dto = std.json.decode<TransferOrdersWire>(raw_json) catch {
+    let clean = extract_json_object(raw_json)
+    let dto = std.json.decode<TransferOrdersWire>(clean) catch {
         _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid transfer orders JSON syntax or shape" }
     }
 

@@ -9,10 +9,17 @@ pub enum ConfigError {
     InvalidValue { key: str, detail: str }
 }
 
+/// Mutually exclusive execution backend selected by `touchline.toml` (never a boolean flag).
+@derive(Copy, Eq, Show)
+pub enum BenchBackend {
+    BaselineHeuristic
+    LiveLlm { provider: adapters.llm.LlmProvider }
+}
+
 /// Validated `touchline.toml` benchmark configuration.
 pub struct TouchlineConfig {
     pub model_id: str
-    pub provider: adapters.llm.LlmProvider
+    pub backend: BenchBackend
     pub base_url: str
     pub api_key_env: str
     pub dataset_path: str
@@ -28,7 +35,7 @@ pub struct TouchlineConfig {
 pub fn TouchlineConfig.default_baseline() -> TouchlineConfig {
     TouchlineConfig {
         model_id: "baseline-heuristic",
-        provider: .OpenAiCompatible,
+        backend: .BaselineHeuristic,
         base_url: "https://api.openai.com/v1/chat/completions",
         api_key_env: "TOUCHLINE_API_KEY",
         dataset_path: "datasets/euro_premier_v1.json",
@@ -77,10 +84,11 @@ pub fn parse_touchline_toml(text: str) -> TouchlineConfig fails { ConfigError } 
             "model_id" => cfg.model_id = expect_str(k, entry.value)?
             "provider" => {
                 let raw = expect_str(k, entry.value)?
-                cfg.provider = match raw {
-                    "openai" | "openrouter" | "openai_compatible" => .OpenAiCompatible
-                    "anthropic" => .Anthropic
-                    _ => fail ConfigError.InvalidValue { key: k.clone(), detail: "expected openai|openrouter|anthropic" }
+                cfg.backend = match raw {
+                    "baseline" => .BaselineHeuristic
+                    "openai" | "openrouter" | "openai_compatible" | "gemini" => .LiveLlm { provider: .OpenAiCompatible }
+                    "anthropic" | "claude" => .LiveLlm { provider: .Anthropic }
+                    _ => fail ConfigError.InvalidValue { key: k.clone(), detail: "expected baseline|openai|openrouter|openai_compatible|gemini|anthropic|claude" }
                 }
             }
             "base_url" => cfg.base_url = expect_str(k, entry.value)?

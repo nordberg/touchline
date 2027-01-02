@@ -215,10 +215,11 @@ test "prompt renderers are deterministic and stay strictly under 1,800 input tok
     assert tp.len() < 6_500
 }
 
-test "execute_with_single_repair recovers on attempt 2 for markdown-fenced, duplicate-ID, and 6-sub payloads, and fails closed when attempt 2 also fails" {
+test "execute_with_single_repair accepts markdown-fenced JSON on attempt 1, repairs malformed/6-sub payloads on attempt 2, and fails closed when attempt 2 also fails" {
     let squad = test_squad()
     let valid_json = valid_match_plan_json()
     let fenced_json = "```json\n${valid_json}\n```"
+    let broken_json = "Here is my plan: {not valid json"
     let six_sub_json = """
     {
       "goalkeeper_id": 1,
@@ -250,15 +251,29 @@ test "execute_with_single_repair recovers on attempt 2 for markdown-fenced, dupl
     """
 
     provide { adapters.baseline.SilentTelemetry } {
-        // Case 1: Markdown-fenced attempt #1 -> repaired on attempt #2.
+        // Case 0: Markdown-fenced valid JSON succeeds cleanly on attempt #1 without wasting a repair call.
         let calls_fenced: u32 = 0
+        let plan0 = execute_with_single_repair(
+            DecisionMeta { trial_index: 0, phase: "match", round: 1 },
+            "initial prompt",
+            { _p =>
+                calls_fenced += 1
+                .Ok(fenced_json.clone())
+            },
+            { raw => try decode_and_parse_match_plan(squad, raw) },
+        )?
+        assert calls_fenced == 1
+        assert plan0.rules_slice().len() == 2
+
+        // Case 1: Malformed JSON syntax on attempt #1 -> repaired on attempt #2.
+        let calls_broken: u32 = 0
         let plan1 = execute_with_single_repair(
             DecisionMeta { trial_index: 0, phase: "match", round: 1 },
             "initial prompt",
             { p =>
-                calls_fenced += 1
-                if calls_fenced == 1 {
-                    .Ok(fenced_json.clone())
+                calls_broken += 1
+                if calls_broken == 1 {
+                    .Ok(broken_json.clone())
                 } else {
                     assert p.contains("REPAIR REQUIRED")
                     .Ok(valid_json.clone())
@@ -266,7 +281,7 @@ test "execute_with_single_repair recovers on attempt 2 for markdown-fenced, dupl
             },
             { raw => try decode_and_parse_match_plan(squad, raw) },
         )?
-        assert calls_fenced == 2
+        assert calls_broken == 2
         assert plan1.rules_slice().len() == 2
 
         // Case 2: 6-substitution attempt #1 -> repaired on attempt #2 citing TooManyPlannedSubstitutions.
