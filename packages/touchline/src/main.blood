@@ -1,5 +1,17 @@
 namespace touchline
 
+@derive(Copy, Eq, Show)
+priv enum PromptDisplay {
+    HidePrompt
+    ShowPrompt
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReplyDisplay {
+    OnFailureOnly
+    AlwaysShowRaw
+}
+
 priv enum CliCommand {
     Help
     Bench {
@@ -10,6 +22,13 @@ priv enum CliCommand {
         out_dir_override: Option<str>
         progress_pref: adapters.tui.ProgressPreference
         failure_policy: bench.ports.TrialFailurePolicy
+    }
+    Probe {
+        config_path: str
+        tier: str
+        phase: adapters.llm.ProbePhase
+        prompt_display: PromptDisplay
+        reply_display: ReplyDisplay
     }
     Play {
         tier: str
@@ -27,6 +46,7 @@ priv fn usage_text() -> str {
 
     USAGE:
       touchline bench [--config touchline.toml] [--tier all|contender|midtable|relegation] [--trials N] [--seed S] [--out-dir DIR] [--tui|--no-tui|--quiet] [--fail-fast]
+      touchline probe [--config touchline.toml] [--phase transfer|matchweek|both] [--tier contender|midtable|relegation] [--show-prompt] [--show-raw]
       touchline play [--tier contender|midtable|relegation] [--seed S]
       touchline calibrate [--trials 100] [--seed S]
     """
@@ -108,6 +128,53 @@ priv fn parse_cli_args(args: [str]) -> CliCommand fails { ConfigError } {
             out_dir_override: move out_dir_override,
             progress_pref,
             failure_policy,
+        }
+    }
+
+    if cmd == "probe" {
+        let config_path = "touchline.toml"
+        let tier = "midtable"
+        let phase: adapters.llm.ProbePhase = .Both
+        let prompt_display: PromptDisplay = .HidePrompt
+        let reply_display: ReplyDisplay = .OnFailureOnly
+
+        loop (i: u64 = 1) {
+            if i >= args.len() { break }
+            let a = args[i]
+            if a == "--config" || a == "-c" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                config_path = args[i + 1].clone()
+                continue(i + 2)
+            } else if a == "--tier" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                tier = args[i + 1].clone()
+                continue(i + 2)
+            } else if a == "--phase" {
+                if i + 1 >= args.len() { fail ConfigError.InvalidValue { key: a.clone(), detail: "missing value" } }
+                let raw = args[i + 1]
+                phase = match raw {
+                    "transfer" => .Transfer
+                    "matchweek" => .MatchWeek
+                    "both" => .Both
+                    _ => fail ConfigError.InvalidValue { key: a.clone(), detail: "expected transfer|matchweek|both" }
+                }
+                continue(i + 2)
+            } else if a == "--show-prompt" {
+                prompt_display = .ShowPrompt
+                continue(i + 1)
+            } else if a == "--show-raw" {
+                reply_display = .AlwaysShowRaw
+                continue(i + 1)
+            } else {
+                fail ConfigError.UnknownKey { key: a.clone() }
+            }
+        }
+        return .Probe {
+            config_path: move config_path,
+            tier: move tier,
+            phase,
+            prompt_display,
+            reply_display,
         }
     }
 
@@ -406,6 +473,111 @@ priv fn run_bench(
     0
 }
 
+priv fn run_probe(
+    config_path: str,
+    tier_raw: str,
+    phase: adapters.llm.ProbePhase,
+    prompt_display: PromptDisplay,
+    reply_display: ReplyDisplay,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let text = std.sys.Fs.read_text(config_path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("touchline probe: cannot read config $config_path: $kind")
+            return 2
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("touchline probe: non-UTF-8 config $config_path at $at")
+            return 2
+        }
+    }
+    let cfg = parse_touchline_toml(text) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline probe: invalid config $config_path: $e")
+            return 2
+        }
+    }
+    let .LiveLlm { provider } = cfg.backend else {
+        std.sys.Stdio.eprintln("touchline probe: config $config_path uses baseline backend; set provider = \"anthropic\" or \"gemini\" to probe a live API")
+        return 2
+    }
+    let .Some(raw_key) = std.sys.Env.var_non_empty(cfg.api_key_env) else {
+        std.sys.Stdio.eprintln("touchline probe: missing environment variable ${cfg.api_key_env} required for live LLM provider ${provider}")
+        return 2
+    }
+    let tiers = parse_tiers(tier_raw) catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline probe: $e")
+            return 2
+        }
+    }
+
+    let endpoint = adapters.llm.LlmEndpointConfig {
+        provider,
+        api_key: std.Redacted.new(move raw_key),
+        base_url: cfg.base_url.clone(),
+        model_id: cfg.model_id.clone(),
+        timeout_ms: cfg.timeout_ms,
+        max_requests_per_sec: cfg.max_requests_per_sec,
+        temperature_milli: 0,
+    }
+    if !write_stdout("probe endpoint: ${endpoint.safe_summary()}\n") { return 1 }
+
+    let ds = provide { adapters.dataset.FsDatasetLoader } {
+        bench.ports.DatasetSource.load_league(cfg.dataset_path)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("touchline probe: failed to load dataset ${cfg.dataset_path}: $e")
+            return 1
+        }
+    }
+
+    let reports = adapters.llm.probe_live_endpoint(endpoint, ds, tiers[0], phase)
+    let failures: u32 = 0
+    for rep in reports {
+        if !write_stdout("\n=== PROBE phase=${rep.phase} latency=${rep.latency_ms}ms prompt_bytes=${rep.prompt_text.len()} ===\n") { return 1 }
+        if prompt_display is .ShowPrompt {
+            if !write_stdout("--- PROMPT ---\n${rep.prompt_text}\n") { return 1 }
+        }
+        match rep.outcome {
+            .Passed { summary } => {
+                if !write_stdout("STATUS: PASS (${summary})\n") { return 1 }
+                if reply_display is .AlwaysShowRaw {
+                    if !write_stdout("--- RAW REPLY ---\n${rep.raw_reply}\n") { return 1 }
+                }
+            }
+            .Failed { error } => {
+                failures += 1
+                if !write_stdout("STATUS: FAIL (${error})\n") { return 1 }
+                if !rep.raw_reply.is_empty() {
+                    if !write_stdout("--- RAW REPLY ---\n${rep.raw_reply}\n") { return 1 }
+                }
+                if !rep.extracted_json.is_empty() && rep.extracted_json != rep.raw_reply {
+                    if !write_stdout("--- EXTRACTED JSON ---\n${rep.extracted_json}\n") { return 1 }
+                }
+            }
+        }
+    }
+
+    if failures == 0 {
+        if !write_stdout("\nprobe result: ALL ${reports.len()} PHASE(S) PASSED\n") { return 1 }
+        0
+    } else {
+        if !write_stdout("\nprobe result: ${failures}/${reports.len()} PHASE(S) FAILED\n") { return 1 }
+        1
+    }
+}
+
 priv fn run_play_summary(tier_raw: str, seed_raw: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let tiers = parse_tiers(tier_raw) catch {
         e => {
@@ -458,6 +630,9 @@ priv fn run_cli() -> u8 needs {
         }
         .Bench { config_path, tier_override, trials_override, seed_override, out_dir_override, progress_pref, failure_policy } => {
             run_bench(config_path, tier_override, trials_override, seed_override, out_dir_override, progress_pref, failure_policy)
+        }
+        .Probe { config_path, tier, phase, prompt_display, reply_display } => {
+            run_probe(config_path, tier, phase, prompt_display, reply_display)
         }
         .Play { tier, seed } => run_play_summary(tier, seed)
         .Calibrate { trials, seed } => run_calibrate(trials, seed)

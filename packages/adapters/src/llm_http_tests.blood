@@ -237,3 +237,68 @@ test "Anthropic adapter sends Bearer+beta for ant auth OAuth tokens, skips adapt
         }
     }
 }
+
+test "probe_with_client captures raw model output and exact JSON decode error on failure without leaking secrets" {
+    let club = llm_test_club()?
+    let clubs = Vec.with_capacity<sim.domain.VerifiedClub>(2)
+    clubs.push(club.clone())
+    clubs.push(club)
+    let ds = bench.ports.VerifiedLeagueDataset {
+        name: "probe-test",
+        content_hash: "h",
+        title_contender_club: sim.domain.ClubId { raw: 1 },
+        mid_table_push_club: sim.domain.ClubId { raw: 1 },
+        relegation_crisis_club: sim.domain.ClubId { raw: 1 },
+        clubs: move clubs,
+        archetypes: [.HighPressPossessor; 20],
+        market_listings: [],
+    }
+
+    let secret = "sk-ant-oat01-probe-secret"
+    let cfg = LlmEndpointConfig {
+        provider: .Anthropic,
+        api_key: std.Redacted.new(secret.clone()),
+        base_url: "http://127.0.0.1:9999/v1/messages",
+        model_id: "claude-haiku-5-5",
+        timeout_ms: 5_000,
+        max_requests_per_sec: 10,
+        temperature_milli: 0,
+    }
+
+    // 1. Transfer probe succeeds cleanly.
+    let ok_transfer = r#"{"content":[{"type":"text","text":"{\"orders\":[]}"}]}"#
+    let stub_ok = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Ok {
+            status: 200,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(ok_transfer),
+        }),
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_ok) } {
+        let reps = probe_with_client(cfg, ds, .MidTablePush, .Transfer)
+        assert reps.len() == 1
+        assert reps[0].outcome is .Passed { .. }
+        assert reps[0].raw_reply.contains("orders")
+    }
+
+    // 2. Matchweek probe preserves verbatim raw_reply when JSON shape mismatches.
+    let bad_mw = r#"{"content":[{"type":"text","text":"{\"goalkeeper_id\":1,\"bad_field\":true}"}]}"#
+    let stub_bad = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Ok {
+            status: 200,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(bad_mw),
+        }),
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_bad) } {
+        let reps = probe_with_client(cfg, ds, .MidTablePush, .MatchWeek)
+        assert reps.len() == 1
+        assert reps[0].raw_reply.contains("bad_field")
+        assert reps[0].extracted_json.contains("bad_field")
+        assert reps[0].outcome is .Failed { error: bench.ports.AgentError.MalformedPayload { .. } }
+    }
+}
