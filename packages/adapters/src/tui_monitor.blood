@@ -1,5 +1,8 @@
 namespace adapters.tui
 
+/// Expected LLM decisions per full 38-round season (6 transfer weeks + 38 matchweeks).
+pub const DECISIONS_PER_SEASON: u32 = 44
+
 /// Messages emitted by the live benchmark monitor TUI.
 @derive(Copy, Eq, Show)
 pub enum MonitorMsg {
@@ -7,11 +10,23 @@ pub enum MonitorMsg {
     ToggleTierFilter
 }
 
-/// Live state rendered by the 100-season benchmark monitor dashboard.
+/// Mutually exclusive live progress presentation mode (replaces boolean `--tui`/`--quiet` flags).
+@derive(Copy, Eq, Show)
+pub enum ProgressDisplayMode {
+    AnsiDashboard { cols: u16, rows: u16 }
+    PlainLines
+    Quiet
+}
+
+/// Live state rendered by the benchmark progress monitor dashboard.
 pub struct MonitorState {
     pub model_id: str
     pub tier: bench.ports.ScenarioTier
     pub target_trials: u32
+    pub decisions_per_trial: u32
+    pub elapsed_ms: u64
+    pub current_activity: str
+    pub recent_decisions: Vec<str>
     pub report: bench.campaign.CampaignReport
     pub latency: adapters.telemetry.LatencySummary
     pub points_histogram: [u32; 5]
@@ -25,9 +40,68 @@ priv fn tier_label(tier: bench.ports.ScenarioTier) -> str {
     }
 }
 
-/// Builds a `MonitorState` snapshot from completed trial events, optional baseline trials, and
-/// decision latency telemetry. All histogram buckets and compliance rates are derived from facts.
-pub fn MonitorState.from_runs(
+priv fn outcome_badge(outcome: bench.ports.ParseOutcome) -> str {
+    match outcome {
+        .FirstTryValid => "OK(1st)"
+        .RepairedValid => "REPAIRED"
+        .RejectedAfterRepair => "REJECTED"
+        .TransportError => "ERR"
+    }
+}
+
+priv fn truncate_line(raw: str, max_bytes: u64) -> str {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let keep = if max_bytes > 3 { max_bytes - 3 } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    for i in 0u64..keep {
+        let b = std.text.byte(trimmed, i)
+        if b == '\n' || b == '\r' {
+            buf.push_byte(' ')
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    if max_bytes > 3 {
+        buf.push_str("...")
+    }
+    std.text.from_utf8_lossy(buf)
+}
+
+priv fn format_duration_ms(ms: u64) -> str {
+    let total_secs = ms / 1_000
+    let mins = total_secs / 60
+    let secs = total_secs % 60
+    if mins == 0 {
+        "${secs}s"
+    } else if secs < 10 {
+        "${mins}m0${secs}s"
+    } else {
+        "${mins}m${secs}s"
+    }
+}
+
+priv fn format_decision_line(seq: u64, d: bench.ports.DecisionWideEvent) -> str {
+    let ms = d.latency_micros / 1_000
+    let badge = outcome_badge(d.parse_outcome)
+    let where_str = if d.round > 0 {
+        "T${d.trial_index} R${d.round} ${d.phase}"
+    } else {
+        "T${d.trial_index} ${d.phase}"
+    }
+    if d.error_tag.is_empty() {
+        "#${seq} ${where_str} | ${badge} | ${ms}ms | ${d.prompt_tokens}->${d.completion_tokens}t"
+    } else {
+        let err_short = truncate_line(d.error_tag, 34)
+        "#${seq} ${where_str} | ${badge} | ${ms}ms | ${err_short}"
+    }
+}
+
+/// Builds a live `MonitorState` snapshot including elapsed time, ETA context, and recent decisions.
+/// All histogram buckets, quantiles, and compliance rates are derived from authoritative events.
+pub fn MonitorState.from_live(
     model_id: str,
     tier: bench.ports.ScenarioTier,
     target_trials: u32,
@@ -35,6 +109,8 @@ pub fn MonitorState.from_runs(
     baseline_trials: Option<[bench.ports.TrialWideEvent]>,
     decisions: [bench.ports.DecisionWideEvent],
     seed: u64,
+    elapsed_ms: u64,
+    decisions_per_trial: u32,
 ) -> MonitorState {
     let report = bench.campaign.compute_campaign_report(trials, baseline_trials, seed)
     let latency = adapters.telemetry.compute_latency_summary(decisions)
@@ -53,14 +129,65 @@ pub fn MonitorState.from_runs(
         }
         hist[b] += 1
     }
+
+    let recent: Vec<str> = []
+    let n = decisions.len()
+    let start_idx: u64 = if n > 3 { n - 3 } else { 0 }
+    for i in start_idx..n {
+        recent.push(format_decision_line(i + 1, decisions[i]))
+    }
+
+    let current_activity: str = if report.trials_completed >= target_trials && target_trials > 0 {
+        "Done (${report.trials_completed}/${target_trials} trials)"
+    } else if n > 0 {
+        let last = decisions[n - 1]
+        if last.round > 0 {
+            "T${last.trial_index} R${last.round}/38 ${last.phase}"
+        } else {
+            "T${last.trial_index} ${last.phase}"
+        }
+    } else if report.trials_completed > 0 {
+        "Trial ${report.trials_completed}/${target_trials}"
+    } else {
+        "Starting trial 0..."
+    }
+
     MonitorState {
         model_id: model_id.clone(),
         tier,
         target_trials,
+        decisions_per_trial,
+        elapsed_ms,
+        current_activity: move current_activity,
+        recent_decisions: move recent,
         report: move report,
         latency: move latency,
         points_histogram: hist,
     }
+}
+
+/// Builds a `MonitorState` snapshot from completed trial events, optional baseline trials, and
+/// decision latency telemetry. All histogram buckets and compliance rates are derived from facts.
+pub fn MonitorState.from_runs(
+    model_id: str,
+    tier: bench.ports.ScenarioTier,
+    target_trials: u32,
+    trials: [bench.ports.TrialWideEvent],
+    baseline_trials: Option<[bench.ports.TrialWideEvent]>,
+    decisions: [bench.ports.DecisionWideEvent],
+    seed: u64,
+) -> MonitorState {
+    MonitorState.from_live(
+        model_id,
+        tier,
+        target_trials,
+        trials,
+        baseline_trials,
+        decisions,
+        seed,
+        0,
+        DECISIONS_PER_SEASON,
+    )
 }
 
 priv fn compliance_pct(lat: adapters.telemetry.LatencySummary) -> u64 {
@@ -79,12 +206,38 @@ priv fn ascii_bar(count: u32, max_count: u32, max_cells: u64) -> str {
     std.text.from_utf8_lossy(buf)
 }
 
+priv fn estimate_eta_str(done: u64, total: u64, elapsed_ms: u64) -> str {
+    if done == 0 || elapsed_ms == 0 {
+        return "--"
+    }
+    if done >= total {
+        return "0s"
+    }
+    let rem = total - done
+    let eta_ms = (elapsed_ms * rem) / done
+    format_duration_ms(eta_ms)
+}
+
 /// Renders the retained-frame integer benchmark monitor dashboard into `v`.
 /// Sized to fit cleanly at both `80x24` and `120x40` with zero overflow or overlap.
 pub fn render_monitor_view(mut v: tui.View<MonitorMsg>, state: MonitorState) {
     let completed = state.report.trials_completed
-    let target = if state.target_trials == 0 { 1 } else { state.target_trials }
-    let permille: u16 = std.num.min((completed.to_u64() * 1_000) / target.to_u64(), 1_000u64).to_u16()
+    let target = if state.target_trials == 0 { 1u32 } else { state.target_trials }
+    let total_expected_calls: u64 = target.to_u64() * state.decisions_per_trial.to_u64()
+    let calls_done = state.latency.decisions_count
+
+    let (prog_done, prog_total): (u64, u64) = if calls_done > 0 && total_expected_calls > 0 {
+        (calls_done, total_expected_calls)
+    } else {
+        (completed.to_u64(), target.to_u64())
+    }
+    let permille: u16 = if prog_total == 0 {
+        0u16
+    } else {
+        std.num.min((prog_done * 1_000) / prog_total, 1_000u64).to_u16()
+    }
+    let pct = permille / 10
+    let eta_str = estimate_eta_str(prog_done, prog_total, state.elapsed_ms)
 
     let delta_line: str = if state.report.delta_points_ci is .Some(ci) {
         let d_whole = ci.mean_milli / 1_000
@@ -104,18 +257,41 @@ pub fn render_monitor_view(mut v: tui.View<MonitorMsg>, state: MonitorState) {
     }
 
     let bucket_labels: [str; 5] = ["00-39", "40-54", "55-69", "70-84", "85+  "]
+    let right_status: str = if calls_done > 0 {
+        "Calls ${calls_done}/${total_expected_calls} | Trials ${completed}/${state.target_trials}"
+    } else {
+        "Trials ${completed}/${state.target_trials}"
+    }
 
     v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { v =>
         tui.kit.status_bar(
             mut v,
             "mon_header",
-            "TOUCHLINE BENCH | ${state.model_id} | ${tier_label(state.tier)}",
-            "Trials ${completed}/${state.target_trials}",
+            "TOUCHLINE | ${state.model_id} | ${tier_label(state.tier)}",
+            right_status,
         )
 
-        tui.kit.panel(mut v, "mon_progress", "Campaign Progress", tui.Box { width: .Fill }) { v =>
+        tui.kit.panel(mut v, "mon_progress", "Campaign Progress (${pct}%)", tui.Box { width: .Fill }) { v =>
             v.progress(tui.ProgressOptions { width: .Fill, permille })
+            v.text("Elapsed=${format_duration_ms(state.elapsed_ms)}  ETA=${eta_str}  Now=${state.current_activity}")
             v.text("P10=${state.report.p10_points}  P50=${state.report.p50_points}  P90=${state.report.p90_points}  Mean=${state.report.mean_points_milli / 1_000}pts  ${delta_line}")
+        }
+
+        tui.kit.panel(mut v, "mon_llm", "Reliability & LLM Latency", tui.Box { width: .Fill }) { v =>
+            v.text("Compliance=${comp}%  1st=${state.latency.first_try_valid_count}  Rep=${state.latency.repaired_valid_count}  Err=${state.latency.rejected_count}  Tok=${state.latency.total_prompt_tokens}/${state.latency.total_completion_tokens}")
+            v.text("Latency(us): p50=${state.latency.p50_micros}  p95=${state.latency.p95_micros}  p99=${state.latency.p99_micros}  Triggers=${state.report.total_triggers_fired}")
+        }
+
+        tui.kit.panel(mut v, "mon_recent", "Recent Decisions", tui.Box { width: .Fill }) { v =>
+            for i in 0u64..3u64 {
+                if i < state.recent_decisions.len() {
+                    v.text(truncate_line(state.recent_decisions[i], 74))
+                } else if i == 0 && state.recent_decisions.len() == 0 {
+                    v.text("(waiting for decisions...)")
+                } else {
+                    v.text(" ")
+                }
+            }
         }
 
         tui.kit.panel(mut v, "mon_hist", "Points Distribution", tui.Box { width: .Fill }) { v =>
@@ -126,14 +302,268 @@ pub fn render_monitor_view(mut v: tui.View<MonitorMsg>, state: MonitorState) {
             }
         }
 
-        tui.kit.panel(mut v, "mon_llm", "Reliability & LLM Latency", tui.Box { width: .Fill }) { v =>
-            v.text("Compliance=${comp}%  Rejections=${state.report.total_schema_rejections}  Triggers=${state.report.total_triggers_fired}")
-            v.text("Latency(us): p50=${state.latency.p50_micros}  p95=${state.latency.p95_micros}  p99=${state.latency.p99_micros}")
-        }
-
         tui.kit.key_hints(mut v, "mon_hints", [
-            tui.kit.KeyHint { key: "q", label: "Quit" },
-            tui.kit.KeyHint { key: "t", label: "Tier" },
+            tui.kit.KeyHint { key: "Ctrl-C", label: "Stop" },
+            tui.kit.KeyHint { key: "Live", label: "Auto-refresh" },
         ])
+    }
+}
+
+priv fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    if bytes.len() == 0 { return }
+    match try std.sys.Stdio.write_out(bytes) {
+        .Ok(()) => ()
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln("touchline: progress stdout write failed: $kind")
+        }
+    }
+}
+
+priv fn clamp_u16(v: u64, lo: u16, hi: u16) -> u16 {
+    if v < lo.to_u64() {
+        lo
+    } else if v > hi.to_u64() {
+        hi
+    } else {
+        v.to_u16()
+    }
+}
+
+/// User preference for benchmark progress rendering (no boolean flag pairs).
+@derive(Copy, Eq, Show)
+pub enum ProgressPreference {
+    Auto
+    ForceDashboard
+    PlainLines
+    Quiet
+}
+
+/// Detects terminal width/height from `$COLUMNS`/`$LINES` when stdout is a TTY, defaulting to `96x24`.
+pub fn detect_progress_mode(pref: ProgressPreference) -> ProgressDisplayMode needs {
+    std.sys.Stdio,
+    std.sys.Env,
+} {
+    match pref {
+        .Quiet => return .Quiet
+        .PlainLines => return .PlainLines
+        .Auto => {
+            if !std.sys.Stdio.is_tty(1) {
+                return .PlainLines
+            }
+        }
+        .ForceDashboard => ()
+    }
+    let cols: u16 = if std.sys.Env.var_non_empty("COLUMNS") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        if parsed is .Some(n) { clamp_u16(n, 80, 140) } else { 96u16 }
+    } else {
+        96u16
+    }
+    let rows: u16 = if std.sys.Env.var_non_empty("LINES") is .Some(raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        if parsed is .Some(n) { clamp_u16(n, 24, 44) } else { 24u16 }
+    } else {
+        24u16
+    }
+    .AnsiDashboard { cols, rows }
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let v = std.bytes.of_str(s)
+    std.bytes.Bytes.from_vec(move v)
+}
+
+/// Synchronized live benchmark progress & telemetry session shared across parallel season trials.
+/// Holds the retained `tui.TestApp` frame buffer so ANSI updates emit minimal cell diffs.
+pub struct LiveMonitorSession {
+    model_id: str
+    tier: bench.ports.ScenarioTier
+    target_trials: u32
+    seed: u64
+    mode: ProgressDisplayMode
+    start_ns: u64
+    last_draw_ns: u64
+    active_alt_screen: bool
+    app: tui.TestApp<MonitorMsg>
+    records: adapters.telemetry.TelemetryRecords
+}
+
+/// Creates a new `LiveMonitorSession` initialized for `(model_id, tier, target_trials, mode)`.
+pub fn LiveMonitorSession.new(
+    model_id: str,
+    tier: bench.ports.ScenarioTier,
+    target_trials: u32,
+    seed: u64,
+    mode: ProgressDisplayMode,
+    start_ns: u64,
+) -> LiveMonitorSession {
+    let (cols, rows): (u16, u16) = match mode {
+        .AnsiDashboard { cols, rows } => (cols, rows)
+        .PlainLines | .Quiet => (80u16, 24u16)
+    }
+    LiveMonitorSession {
+        model_id: model_id.clone(),
+        tier,
+        target_trials,
+        seed,
+        mode,
+        start_ns,
+        last_draw_ns: 0,
+        active_alt_screen: false,
+        app: tui.TestApp.new<MonitorMsg>(cols, rows),
+        records: adapters.telemetry.TelemetryRecords.new(),
+    }
+}
+
+priv fn render_session_frame(mut s: LiveMonitorSession, now_ns: u64) -> std.bytes.Bytes {
+    let elapsed_ms = if now_ns >= s.start_ns { (now_ns - s.start_ns) / 1_000_000 } else { 0 }
+    let mon = MonitorState.from_live(
+        s.model_id,
+        s.tier,
+        s.target_trials,
+        s.records.trials,
+        .None,
+        s.records.decisions,
+        s.seed,
+        elapsed_ms,
+        DECISIONS_PER_SEASON,
+    )
+    s.app.now_ns = now_ns
+    let _ = s.app.draw { v => render_monitor_view(mut v, mon) }
+    s.last_draw_ns = now_ns
+    s.app.rt.out.clone()
+}
+
+/// Enters alternate screen (in `AnsiDashboard` mode) and returns the initial rendered bytes.
+pub fn LiveMonitorSession.begin_bytes(mut s: LiveMonitorSession, now_ns: u64) -> std.bytes.Bytes {
+    match s.mode {
+        .Quiet => std.bytes.Bytes.new()
+        .PlainLines => {
+            bytes_from_str("bench progress: model=${s.model_id} tier=${tier_label(s.tier)} trials=${s.target_trials}\n")
+        }
+        .AnsiDashboard { .. } => {
+            s.active_alt_screen = true
+            let out = std.bytes.Bytes.with_capacity(4_096)
+            // Enter alternate screen buffer + hide cursor + clear home.
+            out.push_str("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+            let frame = render_session_frame(mut s, now_ns)
+            out.push_bytes(frame.view_of())
+            out
+        }
+    }
+}
+
+/// Records a decision wide event and returns any progress output bytes to flush to stdout.
+pub fn LiveMonitorSession.on_decision_bytes(
+    mut s: LiveMonitorSession,
+    event: bench.ports.DecisionWideEvent,
+    now_ns: u64,
+) -> std.bytes.Bytes {
+    s.records.decisions.push(event.clone())
+    let seq = s.records.decisions.len()
+    let total = s.target_trials.to_u64() * DECISIONS_PER_SEASON.to_u64()
+
+    match s.mode {
+        .Quiet => std.bytes.Bytes.new()
+        .PlainLines => {
+            let line = format_decision_line(seq, event)
+            bytes_from_str("  [${seq}/${total}] ${line}\n")
+        }
+        .AnsiDashboard { .. } => {
+            let is_err = event.parse_outcome is .TransportError || event.parse_outcome is .RejectedAfterRepair
+            let due = now_ns >= s.last_draw_ns + 40_000_000
+            if seq <= 5 || seq >= total || is_err || due {
+                render_session_frame(mut s, now_ns)
+            } else {
+                std.bytes.Bytes.new()
+            }
+        }
+    }
+}
+
+/// Records a completed season trial and returns any progress output bytes to flush to stdout.
+pub fn LiveMonitorSession.on_trial_bytes(
+    mut s: LiveMonitorSession,
+    event: bench.ports.TrialWideEvent,
+    now_ns: u64,
+) -> std.bytes.Bytes {
+    s.records.trials.push(event.clone())
+    let done = s.records.trials.len()
+
+    match s.mode {
+        .Quiet => std.bytes.Bytes.new()
+        .PlainLines => {
+            bytes_from_str("  [trial ${done}/${s.target_trials}] rank=#${event.final_rank} pts=${event.points} gd=${event.goal_difference} rej=${event.schema_rejections}\n")
+        }
+        .AnsiDashboard { .. } => {
+            let due = now_ns >= s.last_draw_ns + 40_000_000
+            if done == 1 || done >= s.target_trials.to_u64() || due {
+                render_session_frame(mut s, now_ns)
+            } else {
+                std.bytes.Bytes.new()
+            }
+        }
+    }
+}
+
+/// Restores cursor and exits alternate screen (if active) after rendering the final state.
+pub fn LiveMonitorSession.finish_bytes(mut s: LiveMonitorSession, now_ns: u64) -> std.bytes.Bytes {
+    if !s.active_alt_screen {
+        return std.bytes.Bytes.new()
+    }
+    s.active_alt_screen = false
+    let _ = render_session_frame(mut s, now_ns)
+    bytes_from_str("\x1b[?25h\x1b[?1049l")
+}
+
+/// Clones the accumulated wide-event records for JSONL/summary artifact flushing.
+pub fn LiveMonitorSession.clone_records(s: LiveMonitorSession) -> adapters.telemetry.TelemetryRecords {
+    adapters.telemetry.TelemetryRecords {
+        trials: s.records.trials.clone(),
+        decisions: s.records.decisions.clone(),
+    }
+}
+
+/// Starts live progress rendering for a shared `LiveMonitorSession`.
+pub fn begin_live_progress(
+    session: view std.sync.Shared<std.sync.Mutex<LiveMonitorSession>>,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let now_ns = std.sys.Clock.now()
+    let out = std.sync.Shared.with_mutex(session) { mut s =>
+        s.begin_bytes(now_ns)
+    }
+    write_stdout_bytes(out.view_of())
+}
+
+/// Restores terminal state after a benchmark tier finishes or aborts.
+pub fn finish_live_progress(
+    session: view std.sync.Shared<std.sync.Mutex<LiveMonitorSession>>,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let now_ns = std.sys.Clock.now()
+    let out = std.sync.Shared.with_mutex(session) { mut s =>
+        s.finish_bytes(now_ns)
+    }
+    write_stdout_bytes(out.view_of())
+}
+
+/// Shareable `TelemetrySink` layer that both records wide events for artifact flushing and
+/// streams real-time progress updates to the live TUI dashboard (or plain lines when piped).
+pub layer LiveProgressTelemetry(
+    move session: std.sync.Shared<std.sync.Mutex<LiveMonitorSession>>,
+): bench.ports.TelemetrySink needs { std.sys.Clock, std.sys.Stdio } {
+    fn emit_trial(event: bench.ports.TrialWideEvent) {
+        let now_ns = std.sys.Clock.now()
+        let out = std.sync.Shared.with_mutex(session) { mut s =>
+            s.on_trial_bytes(event, now_ns)
+        }
+        write_stdout_bytes(out.view_of())
+    }
+
+    fn emit_decision(event: bench.ports.DecisionWideEvent) {
+        let now_ns = std.sys.Clock.now()
+        let out = std.sync.Shared.with_mutex(session) { mut s =>
+            s.on_decision_bytes(event, now_ns)
+        }
+        write_stdout_bytes(out.view_of())
     }
 }

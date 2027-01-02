@@ -92,4 +92,90 @@ test "benchmark monitor TUI renders cleanly with zero layout lint issues at 80x2
     assert issues120.len() == 0
     assert app120.contains("DeltaPts:")
     assert app120.contains("p50=420000")
+    assert app120.contains("Recent Decisions")
+}
+
+test "LiveProgressTelemetry streams ANSI dashboard frames on TTY and plain progress lines when piped" {
+    let dec = bench.ports.DecisionWideEvent {
+        trial_index: 0,
+        phase: "matchweek",
+        round: 7,
+        http_status: 200,
+        latency_micros: 850_000,
+        prompt_tokens: 410,
+        completion_tokens: 220,
+        parse_outcome: .FirstTryValid,
+        error_tag: "",
+    }
+    let trial = bench.ports.TrialWideEvent {
+        model_id: "claude-haiku-5-5",
+        tier: .MidTablePush,
+        master_seed: 20261230,
+        trial_index: 0,
+        final_rank: 8,
+        points: 54,
+        goal_difference: 4,
+        xg_for_milli: 51_200,
+        xg_against_milli: 48_900,
+        triggers_fired: 6,
+        schema_rejections: 0,
+        net_transfer_spend_eur: 2_000_000,
+        late_season_availability_bp: 9_300,
+        elapsed_micros: 1_200_000,
+    }
+
+    // 1. ANSI Dashboard mode: enters alt-screen, emits live diff frames, restores cursor & leaves alt-screen.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let sess = std.sync.Shared.new_mutex(LiveMonitorSession.new(
+            "claude-haiku-5-5",
+            .MidTablePush,
+            1,
+            20261230,
+            .AnsiDashboard { cols: 80, rows: 24 },
+            0,
+        ))
+        let sess_for_layer = sess.share()
+        begin_live_progress(sess)
+        provide { LiveProgressTelemetry(move sess_for_layer) } {
+            bench.ports.TelemetrySink.emit_decision(dec)
+            bench.ports.TelemetrySink.emit_trial(trial)
+        }
+        finish_live_progress(sess)
+        let rec = std.sync.Shared.with_mutex(sess) { s => s.clone_records() }
+        std.sync.Shared.release_mutex(move sess)
+
+        assert rec.decisions.len() == 1
+        assert rec.trials.len() == 1
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\x1b[?1049h")
+        assert out.contains("\x1b[?1049l")
+        assert out.contains("claude-haiku-5-5")
+    }
+
+    // 2. PlainLines mode: emits readable progress lines with zero ANSI escape sequences.
+    provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture } {
+        let sess = std.sync.Shared.new_mutex(LiveMonitorSession.new(
+            "claude-haiku-5-5",
+            .MidTablePush,
+            1,
+            20261230,
+            .PlainLines,
+            0,
+        ))
+        let sess_for_layer = sess.share()
+        begin_live_progress(sess)
+        provide { LiveProgressTelemetry(move sess_for_layer) } {
+            bench.ports.TelemetrySink.emit_decision(dec)
+            bench.ports.TelemetrySink.emit_trial(trial)
+        }
+        finish_live_progress(sess)
+        std.sync.Shared.release_mutex(move sess)
+
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert !out.contains("\x1b[?1049h")
+        assert out.contains("[1/44]")
+        assert out.contains("OK(1st)")
+        assert out.contains("[trial 1/1]")
+        assert out.contains("pts=54")
+    }
 }

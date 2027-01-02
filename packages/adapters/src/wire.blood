@@ -538,16 +538,18 @@ pub fn execute_with_single_repair<T>(
     prompt: str,
     call_llm: str -> Result<str, bench.ports.AgentError>,
     parse: str -> Result<T, bench.ports.AgentError>,
-) -> T needs { bench.ports.TelemetrySink } fails { bench.ports.AgentError } {
+) -> T needs { bench.ports.TelemetrySink, std.sys.Clock } fails { bench.ports.AgentError } {
+    let start_ns = std.sys.Clock.now()
     let raw1 = match call_llm(prompt) {
         .Ok(s) => s
         .Err(e) => {
+            let latency_micros = (std.sys.Clock.now() - start_ns) / 1_000
             bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
                 trial_index: meta.trial_index,
                 phase: meta.phase.clone(),
                 round: meta.round,
                 http_status: 0,
-                latency_micros: 0,
+                latency_micros,
                 prompt_tokens: (prompt.len() / 4).to_u32(),
                 completion_tokens: 0,
                 parse_outcome: .TransportError,
@@ -559,12 +561,13 @@ pub fn execute_with_single_repair<T>(
 
     match parse(raw1) {
         .Ok(val) => {
+            let latency_micros = (std.sys.Clock.now() - start_ns) / 1_000
             bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
                 trial_index: meta.trial_index,
                 phase: meta.phase.clone(),
                 round: meta.round,
                 http_status: 200,
-                latency_micros: 0,
+                latency_micros,
                 prompt_tokens: (prompt.len() / 4).to_u32(),
                 completion_tokens: (raw1.len() / 4).to_u32(),
                 parse_outcome: .FirstTryValid,
@@ -577,12 +580,13 @@ pub fn execute_with_single_repair<T>(
             let raw2 = match call_llm(repair_prompt) {
                 .Ok(s) => s
                 .Err(e) => {
+                    let latency_micros = (std.sys.Clock.now() - start_ns) / 1_000
                     bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
                         trial_index: meta.trial_index,
                         phase: meta.phase.clone(),
                         round: meta.round,
                         http_status: 0,
-                        latency_micros: 0,
+                        latency_micros,
                         prompt_tokens: (repair_prompt.len() / 4).to_u32(),
                         completion_tokens: 0,
                         parse_outcome: .TransportError,
@@ -593,12 +597,13 @@ pub fn execute_with_single_repair<T>(
             }
             match parse(raw2) {
                 .Ok(val2) => {
+                    let latency_micros = (std.sys.Clock.now() - start_ns) / 1_000
                     bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
                         trial_index: meta.trial_index,
                         phase: meta.phase.clone(),
                         round: meta.round,
                         http_status: 200,
-                        latency_micros: 0,
+                        latency_micros,
                         prompt_tokens: (repair_prompt.len() / 4).to_u32(),
                         completion_tokens: (raw2.len() / 4).to_u32(),
                         parse_outcome: .RepairedValid,
@@ -607,12 +612,13 @@ pub fn execute_with_single_repair<T>(
                     return val2
                 }
                 .Err(err2) => {
+                    let latency_micros = (std.sys.Clock.now() - start_ns) / 1_000
                     bench.ports.TelemetrySink.emit_decision(bench.ports.DecisionWideEvent {
                         trial_index: meta.trial_index,
                         phase: meta.phase.clone(),
                         round: meta.round,
                         http_status: 200,
-                        latency_micros: 0,
+                        latency_micros,
                         prompt_tokens: (repair_prompt.len() / 4).to_u32(),
                         completion_tokens: (raw2.len() / 4).to_u32(),
                         parse_outcome: .RejectedAfterRepair,

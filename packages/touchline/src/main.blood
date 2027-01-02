@@ -8,6 +8,7 @@ priv enum CliCommand {
         trials_override: Option<u32>
         seed_override: Option<u64>
         out_dir_override: Option<str>
+        progress_pref: adapters.tui.ProgressPreference
     }
     Play {
         tier: str
@@ -24,7 +25,7 @@ priv fn usage_text() -> str {
     touchline — European football management simulator & 100-season CRN LLM benchmark
 
     USAGE:
-      touchline bench [--config touchline.toml] [--tier all|contender|midtable|relegation] [--trials N] [--seed S] [--out-dir DIR]
+      touchline bench [--config touchline.toml] [--tier all|contender|midtable|relegation] [--trials N] [--seed S] [--out-dir DIR] [--tui|--no-tui|--quiet]
       touchline play [--tier contender|midtable|relegation] [--seed S]
       touchline calibrate [--trials 100] [--seed S]
     """
@@ -55,6 +56,7 @@ priv fn parse_cli_args(args: [str]) -> CliCommand fails { ConfigError } {
         let trials_override: Option<u32> = .None
         let seed_override: Option<u64> = .None
         let out_dir_override: Option<str> = .None
+        let progress_pref: adapters.tui.ProgressPreference = .Auto
 
         loop (i: u64 = 1) {
             if i >= args.len() { break }
@@ -81,6 +83,13 @@ priv fn parse_cli_args(args: [str]) -> CliCommand fails { ConfigError } {
                 out_dir_override = .Some(args[i + 1].clone())
                 continue(i + 2)
             } else if a == "--tui" {
+                progress_pref = .ForceDashboard
+                continue(i + 1)
+            } else if a == "--no-tui" || a == "--plain" {
+                progress_pref = .PlainLines
+                continue(i + 1)
+            } else if a == "--quiet" || a == "-q" {
+                progress_pref = .Quiet
                 continue(i + 1)
             } else {
                 fail ConfigError.UnknownKey { key: a.clone() }
@@ -92,6 +101,7 @@ priv fn parse_cli_args(args: [str]) -> CliCommand fails { ConfigError } {
             trials_override,
             seed_override,
             out_dir_override: move out_dir_override,
+            progress_pref,
         }
     }
 
@@ -238,6 +248,7 @@ priv fn run_bench(
     trials_override: Option<u32>,
     seed_override: Option<u64>,
     out_dir_override: Option<str>,
+    progress_pref: adapters.tui.ProgressPreference,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -313,10 +324,19 @@ priv fn run_bench(
         }
     }
 
+    let display_mode = adapters.tui.detect_progress_mode(progress_pref)
     let start_ns = std.sys.Clock.now()
     for tier in tiers {
-        let store = std.sync.Shared.new_mutex(adapters.telemetry.TelemetryRecords.new())
-        let store_for_layer = store.share()
+        let tier_start_ns = std.sys.Clock.now()
+        let session = std.sync.Shared.new_mutex(adapters.tui.LiveMonitorSession.new(
+            cfg.model_id,
+            tier,
+            cfg.trials,
+            cfg.seed,
+            display_mode,
+            tier_start_ns,
+        ))
+        let session_for_layer = session.share()
         let camp_cfg = bench.campaign.CampaignConfig {
             model_id: cfg.model_id.clone(),
             tier,
@@ -324,14 +344,16 @@ priv fn run_bench(
             trial_count: cfg.trials,
         }
 
+        adapters.tui.begin_live_progress(session)
         let out = if live_endpoint_opt is .Some(ep) {
             provide {
-                adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
+                adapters.tui.LiveProgressTelemetry(move session_for_layer),
             } {
                 adapters.llm.run_campaign_live(ep.clone(), camp_cfg, ds)?
             } catch {
                 e => {
-                    std.sync.Shared.release_mutex(move store)
+                    adapters.tui.finish_live_progress(session)
+                    std.sync.Shared.release_mutex(move session)
                     std.sys.Stdio.eprintln("touchline: live campaign failed: $e")
                     return 1
                 }
@@ -339,25 +361,24 @@ priv fn run_bench(
         } else {
             provide {
                 adapters.baseline.BaselineHeuristicAgent,
-                adapters.telemetry.JsonlFileTelemetry(move store_for_layer),
+                adapters.tui.LiveProgressTelemetry(move session_for_layer),
             } {
                 bench.campaign.run_campaign(camp_cfg, ds, .None)?
             } catch {
                 e => {
-                    std.sync.Shared.release_mutex(move store)
+                    adapters.tui.finish_live_progress(session)
+                    std.sync.Shared.release_mutex(move session)
                     std.sys.Stdio.eprintln("touchline: campaign failed: $e")
                     return 1
                 }
             }
         }
 
-        let records = std.sync.Shared.with_mutex(store) { rec =>
-            adapters.telemetry.TelemetryRecords {
-                trials: rec.trials.clone(),
-                decisions: rec.decisions.clone(),
-            }
+        adapters.tui.finish_live_progress(session)
+        let records = std.sync.Shared.with_mutex(session) { s =>
+            s.clone_records()
         }
-        std.sync.Shared.release_mutex(move store)
+        std.sync.Shared.release_mutex(move session)
 
         let tier_dir = std.path.join(cfg.out_dir, "${tier}")
         adapters.telemetry.flush_artifacts(tier_dir, out.report, records) catch {
@@ -427,8 +448,8 @@ priv fn run_cli() -> u8 needs {
             if !write_stdout(usage_text()) { return 1 }
             0
         }
-        .Bench { config_path, tier_override, trials_override, seed_override, out_dir_override } => {
-            run_bench(config_path, tier_override, trials_override, seed_override, out_dir_override)
+        .Bench { config_path, tier_override, trials_override, seed_override, out_dir_override, progress_pref } => {
+            run_bench(config_path, tier_override, trials_override, seed_override, out_dir_override, progress_pref)
         }
         .Play { tier, seed } => run_play_summary(tier, seed)
         .Calibrate { trials, seed } => run_calibrate(trials, seed)

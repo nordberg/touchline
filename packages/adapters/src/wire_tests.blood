@@ -250,7 +250,7 @@ test "execute_with_single_repair accepts markdown-fenced JSON on attempt 1, repa
     }
     """
 
-    provide { adapters.baseline.SilentTelemetry } {
+    provide { std.sys.Clock.Fixed, adapters.baseline.SilentTelemetry } {
         // Case 0: Markdown-fenced valid JSON succeeds cleanly on attempt #1 without wasting a repair call.
         let calls_fenced: u32 = 0
         let plan0 = execute_with_single_repair(
