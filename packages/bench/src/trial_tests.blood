@@ -127,12 +127,42 @@ priv layer DeterministicTrialAgent: bench.ports.ManagerAgent {
     }
 }
 
-priv layer FailingAgent: bench.ports.ManagerAgent {
+priv layer SchemaFailingAgent: bench.ports.ManagerAgent {
     fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
         fail bench.ports.AgentError.MalformedPayload { detail: "bad transfer json" }
     }
 
     fn plan_match_week(_ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.MalformedPayload { detail: "bad matchweek json" }
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
+    }
+}
+
+priv layer FatalAuthAgent: bench.ports.ManagerAgent {
+    fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.FatalConfiguration { status: 401, detail: "invalid api key" }
+    }
+
+    fn plan_match_week(_ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        fail bench.ports.AgentError.FatalConfiguration { status: 401, detail: "invalid api key" }
+    }
+
+    fn revise_half_time(_ctx: bench.ports.HalfTimeContext) -> Option<sim.match_engine.VerifiedHalfTimePlan> fails { bench.ports.AgentError } {
+        .None
+    }
+}
+
+priv layer TimeoutAgent(move calls: std.sync.Shared<std.sync.Mutex<u32>>): bench.ports.ManagerAgent {
+    fn plan_transfer_week(_ctx: bench.ports.TransferContext) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
+        std.sync.Shared.with_mutex(calls) { mut n => n += 1 }
+        fail bench.ports.AgentError.TransportTimeout { elapsed_ms: 5_000 }
+    }
+
+    fn plan_match_week(_ctx: bench.ports.MatchWeekContext) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
+        std.sync.Shared.with_mutex(calls) { mut n => n += 1 }
         fail bench.ports.AgentError.TransportTimeout { elapsed_ms: 5_000 }
     }
 
@@ -156,14 +186,37 @@ test "run_full_season_trial is bit-exact deterministic across repeated runs of (
     }
 }
 
-test "run_full_season_trial fails closed and tallies 44 schema_rejections (6 transfer + 38 matchweek) when ManagerAgent errors" {
+test "run_full_season_trial fails closed on model schema errors under BenchmarkPenalty and aborts on call 1 under FailFast" {
     let ds = make_trial_dataset()?
     let seed = sim.domain.SeasonSeed { raw: 20261230 }
 
-    provide { FailingAgent, NullTelemetry } {
+    provide { SchemaFailingAgent, NullTelemetry } {
         let ev = run_full_season_trial("broken-llm", .MidTablePush, seed, 0, ds)?
         // 6 transfer weeks + 38 combined matchweeks = 44 total LLM decisions per season!
         assert ev.schema_rejections == 44
         assert ev.final_rank >= 1 && ev.final_rank <= 20
+
+        let ff = try run_full_season_trial_with_policy("broken-llm", .MidTablePush, seed, 0, ds, .FailFast)
+        assert ff is .Err(TrialError.FailFastRejection { phase: "transfer", .. })
     }
+}
+
+test "run_full_season_trial aborts immediately on fatal HTTP 4xx config errors and circuit-breaks after 3 consecutive timeouts" {
+    let ds = make_trial_dataset()?
+    let seed = sim.domain.SeasonSeed { raw: 20261230 }
+
+    provide { FatalAuthAgent, NullTelemetry } {
+        let res = try run_full_season_trial("bad-key-llm", .MidTablePush, seed, 0, ds)
+        assert res is .Err(TrialError.FatalAgentConfig { status: 401, .. })
+    }
+
+    let calls = std.sync.Shared.new_mutex(0u32)
+    let calls_layer = calls.share()
+    provide { TimeoutAgent(move calls_layer), NullTelemetry } {
+        let res = try run_full_season_trial("dead-endpoint", .MidTablePush, seed, 0, ds)
+        assert res is .Err(TrialError.TransportCircuitOpen { consecutive_errors: 3, .. })
+    }
+    let total_calls = std.sync.Shared.with_mutex(calls) { n => n }
+    std.sync.Shared.release_mutex(move calls)
+    assert total_calls == 3
 }

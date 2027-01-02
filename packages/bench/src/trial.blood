@@ -109,17 +109,103 @@ priv fn club_availability_bp(club: sim.domain.VerifiedClub) -> u64 {
     (avail * 10_000) / total
 }
 
-/// Executes one complete 38-round season trial (`SummerWindow` -> `MatchWeek 1..19` ->
-/// `WinterWindow` -> `MatchWeek 20..38` -> `Completed`) for `managed_club` driven by
-/// `ManagerAgent`, applying fail-closed fallback penalties on `AgentError`, tallying causal
-/// attribution counters, and emitting one canonical `TrialWideEvent`.
+/// Maximum consecutive transient transport errors tolerated before tripping the circuit breaker.
+pub const MAX_CONSECUTIVE_TRANSPORT_ERRORS: u32 = 3
+
+/// Typed fatal failure aborting a season trial or benchmark campaign early.
+@derive(Eq, Show)
+pub enum TrialError {
+    Season { cause: sim.season.SeasonError }
+    FatalAgentConfig { trial_index: u32, phase: str, round: u8, status: u16, detail: str }
+    TransportCircuitOpen { trial_index: u32, consecutive_errors: u32, last_error: str }
+    FailFastRejection { trial_index: u32, phase: str, round: u8, cause: bench.ports.AgentError }
+}
+
+priv fn handle_agent_error(
+    trial_index: u32,
+    phase: str,
+    round: u8,
+    policy: bench.ports.TrialFailurePolicy,
+    mut consecutive_transport_errors: u32,
+    err: bench.ports.AgentError,
+) fails { TrialError } {
+    match err {
+        .FatalConfiguration { status, detail } => {
+            fail TrialError.FatalAgentConfig {
+                trial_index,
+                phase: phase.clone(),
+                round,
+                status,
+                detail: detail.clone(),
+            }
+        }
+        .TransientTransport { .. } | .TransportTimeout { .. } => {
+            consecutive_transport_errors += 1
+            if consecutive_transport_errors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS {
+                fail TrialError.TransportCircuitOpen {
+                    trial_index,
+                    consecutive_errors: consecutive_transport_errors,
+                    last_error: "$err",
+                }
+            }
+            if policy == .FailFast {
+                fail TrialError.FailFastRejection {
+                    trial_index,
+                    phase: phase.clone(),
+                    round,
+                    cause: err.clone(),
+                }
+            }
+        }
+        .MalformedPayload { .. }
+        | .InvalidMatchPlan { .. }
+        | .InvalidWeeklyDirective { .. }
+        | .InvalidTransferOrder { .. }
+        | .InvalidHalfTimePlan { .. } => {
+            consecutive_transport_errors = 0
+            if policy == .FailFast {
+                fail TrialError.FailFastRejection {
+                    trial_index,
+                    phase: phase.clone(),
+                    round,
+                    cause: err.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Executes one complete 38-round season trial using `BenchmarkPenalty` policy (failing closed on
+/// model schema errors while still aborting immediately on fatal HTTP 4xx config errors or 3
+/// consecutive transport errors).
 pub fn run_full_season_trial(
     model_id: str,
     tier: bench.ports.ScenarioTier,
     master_seed: sim.domain.SeasonSeed,
     trial_index: u32,
     dataset: bench.ports.VerifiedLeagueDataset,
-) -> bench.ports.TrialWideEvent needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } fails { sim.season.SeasonError } {
+) -> bench.ports.TrialWideEvent needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } fails { TrialError } {
+    run_full_season_trial_with_policy(
+        model_id,
+        tier,
+        master_seed,
+        trial_index,
+        dataset,
+        .BenchmarkPenalty,
+    )?
+}
+
+/// Executes one complete 38-round season trial (`SummerWindow` -> `MatchWeek 1..19` ->
+/// `WinterWindow` -> `MatchWeek 20..38` -> `Completed`) for `managed_club` driven by
+/// `ManagerAgent` under `policy`, emitting one canonical `TrialWideEvent`.
+pub fn run_full_season_trial_with_policy(
+    model_id: str,
+    tier: bench.ports.ScenarioTier,
+    master_seed: sim.domain.SeasonSeed,
+    trial_index: u32,
+    dataset: bench.ports.VerifiedLeagueDataset,
+    policy: bench.ports.TrialFailurePolicy,
+) -> bench.ports.TrialWideEvent needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink } fails { TrialError } {
     let managed_club = dataset.club_for_tier(tier)
 
     let clubs_copy = Vec.with_capacity<sim.domain.VerifiedClub>(dataset.clubs.len())
@@ -139,12 +225,15 @@ pub fn run_full_season_trial(
         move market,
         master_seed,
         trial_index,
-    )?
+    ) catch {
+        e => fail TrialError.Season { cause: e }
+    }
 
     let xg_for: u32 = 0
     let xg_against: u32 = 0
     let triggers_fired: u32 = 0
     let schema_rejections: u32 = 0
+    let consecutive_transport_errors: u32 = 0
     let late_avail_sum: u64 = 0
     let late_avail_samples: u64 = 0
 
@@ -167,8 +256,19 @@ pub fn run_full_season_trial(
                             listings: clone_listings(state.market_view().listings_view()),
                         }
                         match try bench.ports.ManagerAgent.plan_transfer_week(ctx) {
-                            .Ok(v) => v
-                            .Err(_) => {
+                            .Ok(v) => {
+                                consecutive_transport_errors = 0
+                                v
+                            }
+                            .Err(err) => {
+                                handle_agent_error(
+                                    trial_index,
+                                    "transfer",
+                                    0,
+                                    policy,
+                                    mut consecutive_transport_errors,
+                                    err,
+                                )?
                                 schema_rejections += 1
                                 []
                             }
@@ -176,7 +276,9 @@ pub fn run_full_season_trial(
                     } else {
                         []
                     }
-                let _ = sim.season.step_transfer_week(mut state, .Some(managed_club), orders)?
+                let _ = sim.season.step_transfer_week(mut state, .Some(managed_club), orders) catch {
+                    e => fail TrialError.Season { cause: e }
+                }
                 continue(step_guard + 1)
             }
             .MatchWeek { round } => {
@@ -214,10 +316,19 @@ pub fn run_full_season_trial(
                         }
                         match move (try bench.ports.ManagerAgent.plan_match_week(mw_ctx)) {
                             .Ok(dec) => {
+                                consecutive_transport_errors = 0
                                 maybe_plan = .Some(move dec.match_plan)
                                 maybe_dir = .Some(move dec.training)
                             }
-                            .Err(_) => {
+                            .Err(err) => {
+                                handle_agent_error(
+                                    trial_index,
+                                    "matchweek",
+                                    round,
+                                    policy,
+                                    mut consecutive_transport_errors,
+                                    err,
+                                )?
                                 schema_rejections += 1
                                 maybe_plan = emergency_assistant_plan(club_snap.squad_view())
                                 maybe_dir = safe_fallback_directive(club_snap)
@@ -231,7 +342,9 @@ pub fn run_full_season_trial(
                     .Some(managed_club),
                     maybe_dir,
                     maybe_plan,
-                )?
+                ) catch {
+                    e => fail TrialError.Season { cause: e }
+                }
 
                 if find_round_fixture_for_club(state.schedule_view(), round, managed_club) is .Some(fx) {
                     for s in round_report.match_summaries {

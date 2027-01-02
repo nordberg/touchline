@@ -229,7 +229,7 @@ test "Anthropic adapter sends Bearer+beta for ant auth OAuth tokens, skips adapt
             club,
             listings: [],
         })
-        assert res is .Err(bench.ports.AgentError.MalformedPayload { .. })
+        assert res is .Err(bench.ports.AgentError.FatalConfiguration { status: 401, .. })
         if res is .Err(e) {
             let rendered = "$e"
             assert rendered.contains("invalid bearer token")

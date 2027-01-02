@@ -533,6 +533,14 @@ pub struct DecisionMeta {
 ///    the typed error and calls `call_llm(repair_prompt)` once more.
 /// 3. Emits a canonical `DecisionWideEvent` (`FirstTryValid`, `RepairedValid`, `RejectedAfterRepair`,
 ///    or `TransportError`) and fails closed if attempt #2 fails.
+priv fn status_of_agent_error(err: bench.ports.AgentError) -> u16 {
+    match err {
+        .FatalConfiguration { status, .. } => status
+        .TransientTransport { status, .. } => status
+        _ => 0
+    }
+}
+
 pub fn execute_with_single_repair<T>(
     meta: DecisionMeta,
     prompt: str,
@@ -548,7 +556,7 @@ pub fn execute_with_single_repair<T>(
                 trial_index: meta.trial_index,
                 phase: meta.phase.clone(),
                 round: meta.round,
-                http_status: 0,
+                http_status: status_of_agent_error(e),
                 latency_micros,
                 prompt_tokens: (prompt.len() / 4).to_u32(),
                 completion_tokens: 0,
@@ -585,7 +593,7 @@ pub fn execute_with_single_repair<T>(
                         trial_index: meta.trial_index,
                         phase: meta.phase.clone(),
                         round: meta.round,
-                        http_status: 0,
+                        http_status: status_of_agent_error(e),
                         latency_micros,
                         prompt_tokens: (repair_prompt.len() / 4).to_u32(),
                         completion_tokens: 0,

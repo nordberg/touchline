@@ -184,6 +184,10 @@ priv fn extract_provider_content(
     }
 }
 
+priv fn is_fatal_http_status(status: u16) -> bool {
+    status == 400 || status == 401 || status == 403 || status == 404 || status == 422
+}
+
 priv fn pace_and_call_llm(
     cfg: LlmEndpointConfig,
     limiter: ratelimit.AtomicLimiter,
@@ -210,22 +214,27 @@ priv fn pace_and_call_llm(
             if kind is .Timeout { .. } {
                 fail bench.ports.AgentError.TransportTimeout { elapsed_ms }
             }
-            fail bench.ports.AgentError.MalformedPayload {
+            fail bench.ports.AgentError.TransientTransport {
+                status: 0,
                 detail: "HTTP transport error for ${cfg.base_url} (${cfg.api_key})",
             }
         }
         http.ClientError.Response { status, .. } => {
-            fail bench.ports.AgentError.MalformedPayload {
-                detail: "HTTP status $status from ${cfg.base_url} (${cfg.api_key})",
+            let detail = "HTTP status $status from ${cfg.base_url} (${cfg.api_key})"
+            if is_fatal_http_status(status) {
+                fail bench.ports.AgentError.FatalConfiguration { status, detail }
             }
+            fail bench.ports.AgentError.TransientTransport { status, detail }
         }
     }
 
     if resp.status < 200 || resp.status >= 300 {
         let snippet = truncate_error_body(std.text.from_utf8_lossy(resp.body), 240)
-        fail bench.ports.AgentError.MalformedPayload {
-            detail: "HTTP status ${resp.status} from ${cfg.base_url} (${cfg.api_key}): $snippet",
+        let detail = "HTTP status ${resp.status} from ${cfg.base_url} (${cfg.api_key}): $snippet"
+        if is_fatal_http_status(resp.status) {
+            fail bench.ports.AgentError.FatalConfiguration { status: resp.status, detail }
         }
+        fail bench.ports.AgentError.TransientTransport { status: resp.status, detail }
     }
 
     let body_text = std.text.from_utf8(resp.body) catch {
@@ -303,7 +312,7 @@ pub fn run_campaign_live(
     std.sys.TlsRoots,
     std.tasks.Tasks,
     bench.ports.TelemetrySink,
-} fails { sim.season.SeasonError } {
+} fails { bench.campaign.TrialError } {
     let reactor_cfg = reactor_config_for_url(endpoint.base_url)
     provide {
         http.DnsLookup,

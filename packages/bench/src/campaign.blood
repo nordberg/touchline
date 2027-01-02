@@ -7,6 +7,7 @@ pub struct CampaignConfig {
     pub tier: bench.ports.ScenarioTier
     pub master_seed: sim.domain.SeasonSeed
     pub trial_count: u32 = 100
+    pub failure_policy: bench.ports.TrialFailurePolicy = .BenchmarkPenalty
 }
 
 /// Aggregated distribution metrics across N paired-seed season trials.
@@ -129,14 +130,21 @@ pub fn run_campaign(
     cfg: CampaignConfig,
     dataset: bench.ports.VerifiedLeagueDataset,
     baseline_trials: Option<[bench.ports.TrialWideEvent]>,
-) -> CampaignOutput needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink, std.tasks.Tasks } fails { sim.season.SeasonError } {
+) -> CampaignOutput needs { bench.ports.ManagerAgent, bench.ports.TelemetrySink, std.tasks.Tasks } fails { TrialError } {
     let indices = Vec.with_capacity<u32>(cfg.trial_count.to_u64())
     for t in 0u32..cfg.trial_count {
         indices.push(t)
     }
 
     let results = std.tasks.par_map(indices) { t =>
-        try run_full_season_trial(cfg.model_id, cfg.tier, cfg.master_seed, t, dataset)
+        try run_full_season_trial_with_policy(
+            cfg.model_id,
+            cfg.tier,
+            cfg.master_seed,
+            t,
+            dataset,
+            cfg.failure_policy,
+        )
     }
 
     let events = Vec.with_capacity<bench.ports.TrialWideEvent>(results.len())

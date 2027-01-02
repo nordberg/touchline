@@ -53,9 +53,20 @@ pub struct HalfTimeContext {
     pub telemetry: sim.match_engine.HalfTimeTelemetry
 }
 
-/// Expected failure algebra for external agent calls (network timeout, wire decode, or domain parse rejection).
+/// Controls how `run_full_season_trial` reacts to non-fatal model schema/domain rejections.
+/// Fatal HTTP 4xx configuration errors and 3 consecutive transport errors always abort.
+@derive(Copy, Eq, Show)
+pub enum TrialFailurePolicy {
+    BenchmarkPenalty
+    FailFast
+}
+
+/// Expected failure algebra for external agent calls (fatal config/auth, transient transport,
+/// wire decode, or domain parse rejection).
 @derive(Eq, Show)
 pub enum AgentError {
+    FatalConfiguration { status: u16, detail: str }
+    TransientTransport { status: u16, detail: str }
     TransportTimeout { elapsed_ms: u64 }
     MalformedPayload { detail: str }
     InvalidMatchPlan { cause: sim.tactics.MatchPlanParseError }
