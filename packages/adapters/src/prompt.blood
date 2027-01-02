@@ -71,8 +71,16 @@ pub fn render_match_week_prompt(ctx: bench.ports.MatchWeekContext) -> str {
     buf.push_u64(coh.to_u64())
     buf.push_byte('\n')
     push_squad_table(mut buf, ctx.club.squad_view())
+    buf.push_str("CONSTRAINTS:\n")
+    buf.push_str("- Pick 1 OK GK (GK=1), exactly 10 distinct OK outfielders (GK=0), and up to 7 distinct OK bench_ids not in XI.\n")
+    buf.push_str("- row: 0=def,1=mid,2=att_mid,3=fwd. channel: 0=left..4=right.\n")
+    buf.push_str("- rules (0..8 items, or []): {\"from_minute\":0..120,\"to_minute\":0..120,\"score\":\"any_score|trailing|level|leading|trailing_by_at_least\",\"action\":\"shift_tactics|substitute|swap_roles\",...}\n")
+    buf.push_str("  - action=shift_tactics adds: \"next_press\",\"next_progression\",\"next_focus\"\n")
+    buf.push_str("  - action=substitute (max 5 total) adds: \"off_starter\":ID,\"on_bench\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"...\"\n")
+    buf.push_str("  - action=swap_roles adds: \"player_a\":ID,\"player_b\":ID\n")
+    buf.push_str("  - optional filters: \"trailing_goals\":1..5,\"red_card_filter\":\"any|team_reduced|opponent_reduced\",\"stamina_player_id\":ID,\"stamina_below\":0..100\n")
     buf.push_str("Return ONLY raw JSON (no markdown fences):\n")
-    buf.push_str("{\"goalkeeper_id\":ID,\"outfield\":[{\"player_id\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"center_back|full_back|wing_back|holding_mid|box_to_box|playmaker|winger|inside_forward|striker\"}],\"bench_ids\":[ID...],\"press\":\"low_block|mid_block|high_press|counter_press\",\"progression\":\"patient_possession|balanced_build|vertical_counter|direct_channel\",\"focus\":\"left_overload|half_spaces|central_through|right_overload|balanced_width\",\"rules\":[...],\"training_focus\":\"tactical_cohesion|physical_conditioning|attacking_patterns|defensive_shape|active_recovery\",\"training_intensity\":\"low|standard|high\",\"rested_players\":[ID...]}\n")
+    buf.push_str("{\"goalkeeper_id\":ID,\"outfield\":[{\"player_id\":ID,\"row\":0..3,\"channel\":0..4,\"role\":\"center_back|full_back|wing_back|holding_mid|box_to_box|playmaker|winger|inside_forward|striker\"}],\"bench_ids\":[ID...],\"press\":\"low_block|mid_block|high_press|counter_press\",\"progression\":\"patient_possession|balanced_build|vertical_counter|direct_channel\",\"focus\":\"left_overload|half_spaces|central_through|right_overload|balanced_width\",\"rules\":[],\"training_focus\":\"tactical_cohesion|physical_conditioning|attacking_patterns|defensive_shape|active_recovery\",\"training_intensity\":\"low|standard|high\",\"rested_players\":[ID...]}\n")
     std.text.from_utf8_lossy(buf)
 }
 

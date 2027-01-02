@@ -39,7 +39,7 @@ priv struct TouchlineRuleWire {
 priv struct MatchPlanWire {
     goalkeeper_id: u32
     outfield: Vec<OutfieldSlotWire>
-    bench_ids: Vec<u32>
+    bench_ids: Vec<u32> = []
     press: str
     progression: str
     focus: str
@@ -75,7 +75,7 @@ priv struct WeeklyDirectiveWire {
 priv struct MatchWeekDecisionWire {
     goalkeeper_id: u32
     outfield: Vec<OutfieldSlotWire>
-    bench_ids: Vec<u32>
+    bench_ids: Vec<u32> = []
     press: str
     progression: str
     focus: str
@@ -290,7 +290,7 @@ pub fn decode_and_parse_match_plan(
 ) -> sim.tactics.VerifiedMatchPlan fails { bench.ports.AgentError } {
     let clean = extract_json_object(raw_json)
     let dto = std.json.decode<MatchPlanWire>(clean) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid JSON syntax or shape (ensure raw JSON with no markdown fences)" }
+        e => fail bench.ports.AgentError.MalformedPayload { detail: "invalid match plan JSON: $e" }
     }
 
     let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(dto.outfield.len())
@@ -340,7 +340,7 @@ pub fn decode_and_parse_half_time_plan(
 ) -> sim.match_engine.VerifiedHalfTimePlan fails { bench.ports.AgentError } {
     let clean = extract_json_object(raw_json)
     let dto = std.json.decode<HalfTimePlanWire>(clean) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid half-time JSON syntax or shape" }
+        e => fail bench.ports.AgentError.MalformedPayload { detail: "invalid half-time JSON: $e" }
     }
 
     let next_profile: Option<sim.tactics.TacticalProfile> = if !dto.press.is_empty() {
@@ -381,7 +381,7 @@ pub fn decode_and_parse_weekly_directive(
 ) -> sim.season.VerifiedWeeklyDirective fails { bench.ports.AgentError } {
     let clean = extract_json_object(raw_json)
     let dto = std.json.decode<WeeklyDirectiveWire>(clean) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid weekly directive JSON syntax or shape" }
+        e => fail bench.ports.AgentError.MalformedPayload { detail: "invalid weekly directive JSON: $e" }
     }
 
     let rested = Vec.with_capacity<sim.domain.PlayerId>(dto.rested_players.len())
@@ -411,7 +411,7 @@ pub fn decode_and_parse_match_week_decision(
 ) -> bench.ports.MatchWeekDecision fails { bench.ports.AgentError } {
     let clean = extract_json_object(raw_json)
     let dto = std.json.decode<MatchWeekDecisionWire>(clean) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid matchweek JSON syntax or shape (ensure raw JSON with no markdown fences)" }
+        e => fail bench.ports.AgentError.MalformedPayload { detail: "invalid matchweek JSON: $e" }
     }
 
     let slots = Vec.with_capacity<sim.domain.OutfieldSlot>(dto.outfield.len())
@@ -484,7 +484,7 @@ pub fn decode_and_parse_transfer_orders(
 ) -> Vec<sim.season.VerifiedTransferOrder> fails { bench.ports.AgentError } {
     let clean = extract_json_object(raw_json)
     let dto = std.json.decode<TransferOrdersWire>(clean) catch {
-        _ => fail bench.ports.AgentError.MalformedPayload { detail: "invalid transfer orders JSON syntax or shape" }
+        e => fail bench.ports.AgentError.MalformedPayload { detail: "invalid transfer orders JSON: $e" }
     }
 
     let raw_orders = Vec.with_capacity<sim.season.RawTransferOrder>(dto.orders.len())
