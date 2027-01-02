@@ -164,3 +164,76 @@ test "HttpLlmAgent executes hermetic stubbed combined matchweek request and tran
         }
     }
 }
+
+test "Anthropic adapter sends Bearer+beta for ant auth OAuth tokens, skips adaptive thinking blocks, and captures error snippets" {
+    let oat_secret = "sk-ant-oat01-test-oauth-token"
+    let oat_cfg = LlmEndpointConfig {
+        provider: .Anthropic,
+        api_key: std.Redacted.new("  ${oat_secret}\n"),
+        base_url: "http://127.0.0.1:9999/v1/messages",
+        model_id: "claude-haiku-5-5",
+        timeout_ms: 5_000,
+        max_requests_per_sec: 10,
+        temperature_milli: 0,
+    }
+    let req = build_chat_request(oat_cfg, "hello")?
+    assert req.headers.get("authorization") == .Some("Bearer ${oat_secret}")
+    assert req.headers.get("anthropic-beta") == .Some("oauth-2025-04-20")
+    assert req.headers.get("anthropic-version") == .Some("2023-06-01")
+    assert req.headers.get("x-api-key") == .None
+
+    let thinking_body = r#"{"content":[{"type":"thinking","thinking":"analyzing squad stamina"},{"type":"text","text":"```json\n{\"orders\":[]}\n```"}]}"#
+    let stub_think = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Ok {
+            status: 200,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(thinking_body),
+        }),
+    }
+    let club = llm_test_club()?
+    provide {
+        std.sys.Clock.Fixed,
+        adapters.baseline.SilentTelemetry,
+        http.Client.Stub(move stub_think),
+        HttpLlmAgent(oat_cfg.clone()),
+    } {
+        let orders = bench.ports.ManagerAgent.plan_transfer_week(bench.ports.TransferContext {
+            trial_index: 0,
+            phase: .SummerWindow { week: 1 },
+            club: club.clone(),
+            listings: [],
+        })?
+        assert orders.len() == 0
+    }
+
+    let stub_401 = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0,
+        default_reply: .Some(.Ok {
+            status: 401,
+            headers: http.ClientHeaders.new(),
+            body: std.bytes.of_str(r#"{"type":"error","error":{"type":"authentication_error","message":"invalid bearer token"}}"#),
+        }),
+    }
+    provide {
+        std.sys.Clock.Fixed,
+        adapters.baseline.SilentTelemetry,
+        http.Client.Stub(move stub_401),
+        HttpLlmAgent(move oat_cfg),
+    } {
+        let res = try bench.ports.ManagerAgent.plan_transfer_week(bench.ports.TransferContext {
+            trial_index: 0,
+            phase: .SummerWindow { week: 1 },
+            club,
+            listings: [],
+        })
+        assert res is .Err(bench.ports.AgentError.MalformedPayload { .. })
+        if res is .Err(e) {
+            let rendered = "$e"
+            assert rendered.contains("invalid bearer token")
+            assert !rendered.contains(oat_secret)
+        }
+    }
+}
